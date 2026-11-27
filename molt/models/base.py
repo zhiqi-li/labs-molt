@@ -18,7 +18,7 @@
 
 import inspect
 import os
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Optional, Union
@@ -473,8 +473,17 @@ class BaseModel(nn.Module):
                 )
             attn_for_from_pretrained = "sdpa"
             backend_kwarg = {"backend": BackendConfig(**backend_cfg)}
+            cp_sdpa = os.environ.get("MOLT_CP_SDPA_BACKEND", "")
+            if cp_sdpa and self.cp_size > 1:
+                # AutoModel wraps every forward in sdpa_kernel(sdpa_method) and sets the same
+                # backends globally; under CP it defaults to [FLASH, EFFICIENT], so the backend
+                # set must be widened here as well as prioritised in forward().
+                backend_kwarg["sdpa_method"] = [b.lower() for b in _CP_SDPA_BACKENDS[cp_sdpa]]
             if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-                print(f"[Attn] AutoModel custom backend={backend_attn}; config attn_implementation=sdpa.")
+                print(
+                    f"[Attn] AutoModel custom backend={backend_attn}; config attn_implementation=sdpa; "
+                    f"cp_sdpa={cp_sdpa or 'default'}."
+                )
 
         # AutoModel bundles device_mesh/moe_mesh/distributed_config/moe_config/AC into
         # a single DistributedSetup; wrap our pre-built meshes via MeshContext.from_meshes.
@@ -944,6 +953,11 @@ class BaseModel(nn.Module):
                             "(prepare_model_inputs_for_cp); this model lacks it — run with "
                             "cp_size=1 (use TP/EP for memory)."
                         )
+                    # The hook runs block-diagonal CP for single trajectories too; apply the
+                    # MOLT_BLOCKDIAG_* config here, not only on the first packed (B>1) batch.
+                    from molt.models.vlm_packing import ensure_blockdiag_cp_varlen_configured
+
+                    ensure_blockdiag_cp_varlen_configured()
                     # Fail fast when image-placeholder tokens are present but mm_inputs is empty
                     # (rollout dropped the image): get_rope_index would hit image_grid_thw=None
                     # and crash cryptically. Likely cause: a chat agent attaching images only at
@@ -1021,6 +1035,15 @@ class BaseModel(nn.Module):
             # code keeps it alive until loss.backward() completes.
             cp_context_stack.enter_context(forward_ctx)
             forward_ctx = nullcontext()
+        sdpa_ctx = _cp_sdpa_backend_ctx() if cp_forward else None
+        if sdpa_ctx is not None:
+            # Nested inside the CP context, which pins SDPA to [FLASH, EFFICIENT]; the
+            # backend flags are process-global, so they must stay set through the
+            # activation-checkpoint recompute that runs in backward.
+            if cp_context_stack is not None:
+                cp_context_stack.enter_context(sdpa_ctx)
+            else:
+                forward_ctx = _nested_ctx(forward_ctx, sdpa_ctx)
 
         # R3: replay the rollout's per-token expert selection so the training router
         # picks the same experts (kills routing drift). Ids sharded to this rank's order.
@@ -1084,6 +1107,35 @@ class BaseModel(nn.Module):
         output = _normalize_output(output)
         output = attach_nemo_moe_aux_loss(output, self.model)
         return output, rolled_sequences, cp_forward, indices, batch, seqlen
+
+
+_CP_SDPA_BACKENDS = {
+    "cudnn": ("CUDNN_ATTENTION", "FLASH_ATTENTION", "EFFICIENT_ATTENTION"),
+    "flash": ("FLASH_ATTENTION", "EFFICIENT_ATTENTION"),
+}
+
+
+def _cp_sdpa_backend_ctx():
+    """``MOLT_CP_SDPA_BACKEND``: SDPA kernel priority for the round-robin CP (torch ring) forward.
+
+    ``cudnn`` puts cuDNN fused attention first (≈1.5x FA2 fwd+bwd at Qwen3.5's head_dim 256 on
+    H100/H200); unset keeps AutoModel's [FLASH, EFFICIENT] choice. Packed (B>1) VLM batches use
+    block-diagonal CP instead, whose kernel is MOLT_BLOCKDIAG_ATTN_BACKEND.
+    """
+    name = os.environ.get("MOLT_CP_SDPA_BACKEND", "")
+    if not name:
+        return None
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    if name not in _CP_SDPA_BACKENDS:
+        raise ValueError(f"MOLT_CP_SDPA_BACKEND={name!r}; expected one of {sorted(_CP_SDPA_BACKENDS)}")
+    return sdpa_kernel([getattr(SDPBackend, b) for b in _CP_SDPA_BACKENDS[name]], set_priority=True)
+
+
+@contextmanager
+def _nested_ctx(outer, inner):
+    with outer, inner:
+        yield
 
 
 def _install_fp32_residual(model: nn.Module) -> None:
