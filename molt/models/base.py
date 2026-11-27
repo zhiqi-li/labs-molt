@@ -459,6 +459,18 @@ class BaseModel(nn.Module):
                 backend_cfg["dispatcher_num_sms"] = int(os.environ["MOLT_MOE_DISPATCHER_NUM_SMS"])
             if os.environ.get("MOLT_MOE_RECOMPUTE_CACHE"):
                 backend_cfg["dispatcher_recompute_cache"] = os.environ["MOLT_MOE_RECOMPUTE_CACHE"]
+            # Non-blocking HybridEP dispatch (no per-layer host sync); overflow trips a device assert.
+            if os.environ.get("MOLT_MOE_CAPACITY_FACTOR"):
+                backend_cfg["dispatcher_capacity_factor"] = float(os.environ["MOLT_MOE_CAPACITY_FACTOR"])
+            # Only valid when every EP rank dispatches the same token count (MOLT_EP_CP_PAD_SYNC=1).
+            if os.environ.get("MOLT_MOE_EQUAL_TOKEN_COUNTS", "0") == "1":
+                if os.environ.get("MOLT_EP_CP_PAD_SYNC", "1") != "1":
+                    raise ValueError("MOLT_MOE_EQUAL_TOKEN_COUNTS=1 requires MOLT_EP_CP_PAD_SYNC=1")
+                backend_cfg["dispatcher_equal_token_counts"] = True
+            if os.environ.get("MOLT_MOE_HYBRIDEP_MAX_TOKENS_PER_RANK"):
+                backend_cfg["dispatcher_hybridep_max_tokens_per_rank"] = int(
+                    os.environ["MOLT_MOE_HYBRIDEP_MAX_TOKENS_PER_RANK"]
+                )
             attn_for_from_pretrained = "sdpa"
             backend_kwarg = {"backend": BackendConfig(**backend_cfg)}
             if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
