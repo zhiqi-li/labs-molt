@@ -46,6 +46,27 @@ def _ray_runtime_env_vars():
         "MOLT_VLLM_MM_CACHE_GB",
         "MOLT_VLLM_MM_CACHE_TYPE",
         "MOLT_FSDP_NO_RESHARD_AFTER_FWD",
+        "MOLT_MOE_SHARED_EXPERT_OVERLAP",
+        "MOLT_MOE_HYBRIDEP_PERMUTE_FUSION",
+        "MOLT_MOE_HYBRIDEP_COMPACT_ROUTING",
+        "MOLT_MOE_ASYNC_DISPATCH",
+        "MOLT_MOE_ENABLE_FSDP_OPTS",
+        "MOLT_MOE_COMPILE_ROUTER",
+        "MOLT_MOE_DISPATCHER_NUM_SMS",
+        "MOLT_MOE_DISPATCHER",
+        "MOLT_MOE_EXPERTS",
+        "MOLT_MOE_RESHARD_AFTER_FWD",
+        "MOLT_LINEAR_BACKEND",
+        "MOLT_RMS_NORM",
+        "MOLT_GATE_PRECISION",
+        "MOLT_ATTN_OVERRIDE",
+        "MOLT_EP_CP_PAD_SYNC",
+        "MOLT_REFIT_BF16_BULK",
+        "MOLT_PROFILE_PHASES",
+        "MOLT_PARTIAL_AC_STRIDE",
+        "MOLT_MOE_RECOMPUTE_CACHE",
+        "MOLT_BLOCKDIAG_ATTN_BACKEND",
+        "MOLT_BLOCKDIAG_KV_EXCHANGE",
         "MOLT_PAUSE_GC_DURING_TRAIN",
         "MOLT_FULL_LAYER_AC",
         "MOLT_CHUNKED_LM_HEAD",
@@ -1075,7 +1096,7 @@ if __name__ == "__main__":
     if not args.actor.model_name_or_path:
         raise ValueError("--actor.model_name_or_path is required")
 
-    if not args.vllm.num_engines or args.vllm.num_engines <= 0:
+    if not args.train.rollout_replay_dir and (not args.vllm.num_engines or args.vllm.num_engines <= 0):
         raise NotImplementedError(
             "RL rollout currently requires vLLM. Set --vllm.num_engines > 0; "
             "actor-side generation fallback is not wired in this AutoModel path."
@@ -1324,7 +1345,7 @@ if __name__ == "__main__":
             ) from exc
 
     if args.fsdp.packing_samples:
-        assert args.vllm.num_engines > 0, "Only support `--fsdp.packing_samples` with vLLM."
+        assert args.vllm.num_engines > 0 or args.train.rollout_replay_dir, "Only support `--fsdp.packing_samples` with vLLM."
         allowed_attn = {"te", "flash_attention_2", "tilelang"}
         if args.data.max_images_per_prompt > 0 and args.fsdp.cp_size > 1:
             allowed_attn.add("sdpa")

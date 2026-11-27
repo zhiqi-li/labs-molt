@@ -1137,11 +1137,14 @@ class TrainingActor(BaseRLTrainer):
         self._broadcast_lock_wait_s = time.time() - _t0
         _t0 = time.time()
         try:
-            batch_vllm_engine_call(self.vllm_engines, "pause_generation")
+            if self.vllm_engines:
+                batch_vllm_engine_call(self.vllm_engines, "pause_generation")
             super().broadcast_to_vllm()
             if self._prefix_caching_enabled:
-                batch_vllm_engine_call(self.vllm_engines, "reset_prefix_cache")
-            batch_vllm_engine_call(self.vllm_engines, "resume_generation")
+                if self.vllm_engines:
+                    batch_vllm_engine_call(self.vllm_engines, "reset_prefix_cache")
+            if self.vllm_engines:
+                batch_vllm_engine_call(self.vllm_engines, "resume_generation")
         finally:
             ray.get(self.vllm_lock.release.remote())
             self._broadcast_transfer_s = time.time() - _t0

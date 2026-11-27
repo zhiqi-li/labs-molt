@@ -38,8 +38,8 @@ def resolve_ac_mode(value: Union[bool, str, None]) -> Union[bool, str]:
     """
     if isinstance(value, str):
         v = value.strip().lower()
-        if v == "selective":
-            return "selective"
+        if v in ("selective", "moe"):
+            return v
         return v not in ("", "false", "none", "off", "0")
     return bool(value)
 

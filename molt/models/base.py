@@ -410,6 +410,9 @@ class BaseModel(nn.Module):
             # Disable TE fused RoPE everywhere: VLM mRoPE position tensors don't match
             # the simpler 4D rotary layout the fused kernel expects (first surfaced under
             # Qwen3.5-MoE CP; disabled unconditionally to keep RoPE correct on all paths).
+            if os.environ.get("MOLT_ATTN_OVERRIDE"):
+                backend_attn = os.environ["MOLT_ATTN_OVERRIDE"]
+                using_te = backend_attn == "te"
             backend_cfg = {"attn": backend_attn, "rope_fusion": False}
             # Pin the MoE dispatcher (BackendConfig otherwise auto-selects on deep_ep
             # importability, silently changing the training path). Default hybridep to
@@ -439,6 +442,23 @@ class BaseModel(nn.Module):
             # rollout-vs-train logprobs diverge and vllm_kl climbs. Matches slime/verl.
             # Override: MOLT_GATE_PRECISION.
             backend_cfg["gate_precision"] = os.environ.get("MOLT_GATE_PRECISION", "float32")
+            # Opt-in MoE MFU backend knobs (all default-OFF for A/B benchmarking)
+            if os.environ.get("MOLT_MOE_SHARED_EXPERT_OVERLAP", "0") == "1":
+                backend_cfg["shared_expert_overlap"] = True
+            if os.environ.get("MOLT_MOE_HYBRIDEP_PERMUTE_FUSION", "0") == "1":
+                backend_cfg["dispatcher_hybridep_permute_fusion"] = True
+            if os.environ.get("MOLT_MOE_HYBRIDEP_COMPACT_ROUTING", "0") == "1":
+                backend_cfg["dispatcher_hybridep_compact_routing"] = True
+            if os.environ.get("MOLT_MOE_ASYNC_DISPATCH", "0") == "1":
+                backend_cfg["dispatcher_async_dispatch"] = True
+            if os.environ.get("MOLT_MOE_ENABLE_FSDP_OPTS", "0") == "1":
+                backend_cfg["enable_fsdp_optimizations"] = True
+            if os.environ.get("MOLT_MOE_COMPILE_ROUTER", "0") == "1":
+                backend_cfg["compile_router_weight"] = True
+            if os.environ.get("MOLT_MOE_DISPATCHER_NUM_SMS"):
+                backend_cfg["dispatcher_num_sms"] = int(os.environ["MOLT_MOE_DISPATCHER_NUM_SMS"])
+            if os.environ.get("MOLT_MOE_RECOMPUTE_CACHE"):
+                backend_cfg["dispatcher_recompute_cache"] = os.environ["MOLT_MOE_RECOMPUTE_CACHE"]
             attn_for_from_pretrained = "sdpa"
             backend_kwarg = {"backend": BackendConfig(**backend_cfg)}
             if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
@@ -465,7 +485,7 @@ class BaseModel(nn.Module):
         # deep models such as Qwen3.8-27B (64L, H=5120: 100 GiB -> 25 GiB at CP=4).
         _orig_full_layer_ac = None
         _fsdp_parallelizer_cls = None
-        if os.environ.get("MOLT_FULL_LAYER_AC", "0") == "1":
+        if os.environ.get("MOLT_FULL_LAYER_AC", "0") == "1" and ac_setting is True:
             try:
                 from nemo_automodel.components.distributed.parallelizer import ModelParallelizer
 
@@ -474,6 +494,24 @@ class BaseModel(nn.Module):
                 ModelParallelizer._use_full_layer_activation_checkpointing = lambda self, model: True
             except Exception:
                 _fsdp_parallelizer_cls = None
+        _partial_ac_stride = int(os.environ.get("MOLT_PARTIAL_AC_STRIDE", "0") or "0")
+        _orig_apply_full_ac = None
+        _ac_mod = None
+        if _partial_ac_stride > 1:
+            try:
+                import nemo_automodel.components.distributed.activation_checkpointing as _ac_mod
+                import nemo_automodel.components.distributed.parallelizer as _par_mod
+                _orig_apply_full_ac = _ac_mod.apply_full_layer_checkpointing_to_layers
+                def _strided_full_ac(model, layers, *a, **kw):
+                    kept = [ly for i, ly in enumerate(layers) if i % _partial_ac_stride == 0]
+                    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                        print(f"[PartialAC] stride={_partial_ac_stride}: checkpointing {len(kept)}/{len(layers)} layers", flush=True)
+                    return _orig_apply_full_ac(model, kept, *a, **kw)
+                _ac_mod.apply_full_layer_checkpointing_to_layers = _strided_full_ac
+                _par_mod.apply_full_layer_checkpointing_to_layers = _strided_full_ac
+            except Exception as exc:
+                print(f"[PartialAC] hook skipped: {exc}", flush=True)
+                _orig_apply_full_ac = None
         try:
             self.model = ModelCls.from_pretrained(
                 pretrain_or_model,
@@ -494,6 +532,10 @@ class BaseModel(nn.Module):
         finally:
             if _fsdp_parallelizer_cls is not None and _orig_full_layer_ac is not None:
                 _fsdp_parallelizer_cls._use_full_layer_activation_checkpointing = _orig_full_layer_ac
+            if _ac_mod is not None and _orig_apply_full_ac is not None:
+                _ac_mod.apply_full_layer_checkpointing_to_layers = _orig_apply_full_ac
+                import nemo_automodel.components.distributed.parallelizer as _par_mod
+                _par_mod.apply_full_layer_checkpointing_to_layers = _orig_apply_full_ac
         # An unmatched --*.lora_target_modules leaves every parameter frozen (AutoModel freezes
         # the base before patching); fail instead of training nothing.
         if self.peft_config is not None and not any(p.requires_grad for p in self.model.parameters()):
@@ -619,7 +661,17 @@ class BaseModel(nn.Module):
         routing = routed_experts  # (B, vllm_layers, topk, S), seq last
         # The -1 fill keeps CP pad tokens out of expert 0, so RouterReplay leaves them at
         # the live selection.
-        if cp_forward and self.packing_samples:
+        if cp_forward and self.packing_samples and indices is not None:
+            # VLM block-diagonal packed CP: pack [B, L, K, S] -> [1, S_packed_aligned, L, K]
+            # matching packed_ids before handing to ContextParallelSharder.
+            b, n_layers, topk, s = routing.shape
+            flat = routing.permute(0, 3, 1, 2).reshape(b * s, n_layers, topk).index_select(0, indices)
+            target_len = getattr(self, "_vlm_packed_aligned_len", flat.shape[0])
+            if flat.shape[0] < target_len:
+                flat = F.pad(flat, (0, 0, 0, 0, 0, target_len - flat.shape[0]), value=-1)
+            sharded = self._cp_sharder.shard_token_tensor(flat.unsqueeze(0), seq_dim=1, fill=-1)
+            per_token = sharded.reshape(-1, n_layers, topk).long()
+        elif cp_forward and self.packing_samples and not getattr(self, "is_vlm", False):
             # THD layouts shard the flattened [B*S] stream and take the token axes leading,
             # so hand the verb a token-major view; the shard returns one row per local token.
             per_token = self._cp_sharder.shard_token_tensor(routing.permute(0, 3, 1, 2), fill=-1).long()
@@ -629,7 +681,7 @@ class BaseModel(nn.Module):
             b, n_layers, topk, s = routing.shape
             # (B, layers, topk, S) seq-last -> (B*S, layers, topk) token-major, one row per token
             per_token = routing.permute(0, 3, 1, 2).reshape(b * s, n_layers, topk).long()
-            if self.packing_samples:
+            if self.packing_samples and indices is not None:
                 per_token = per_token.index_select(0, indices)  # drop pad tokens for the packed order
                 if pad_to_tokens is not None:
                     # Match the EP-equalized pack. Expert 0, not the -1 sentinel: Gate
@@ -721,7 +773,18 @@ class BaseModel(nn.Module):
                 pad_token_id=pad_id,
                 align_multiple=align_mult,
             )
+            if self._ep_pad_group is not None and os.environ.get("MOLT_EP_CP_PAD_SYNC", "1") == "1":
+                cur_len = torch.tensor(int(packed_ids.size(1)), device=packed_ids.device, dtype=torch.long)
+                dist.all_reduce(cur_len, op=dist.ReduceOp.MAX, group=self._ep_pad_group)
+                extra_pad = int(cur_len.item()) - int(packed_ids.size(1))
+                if extra_pad > 0:
+                    from molt.models.vlm_packing import _pad_mrope_positions
+                    packed_ids = F.pad(packed_ids, (0, extra_pad), value=pad_id)
+                    rolled_sequences = F.pad(rolled_sequences, (0, extra_pad), value=pad_id)
+                    packed_seq_ids = F.pad(packed_seq_ids, (0, extra_pad), value=0)
+                    packed_pos_ids = _pad_mrope_positions(packed_pos_ids, extra_pad)
             self._vlm_packed_len = packed_len
+            self._vlm_packed_aligned_len = int(packed_ids.size(1))
             forward_attention_mask = None
             clean_mm = {k: v for k, v in mm_inputs.items() if k not in ("mm_token_type_ids", "token_type_ids")}
             cp_batch = {
@@ -751,6 +814,20 @@ class BaseModel(nn.Module):
                         routed_experts = F.pad(routed_experts, (0, pad), value=-1)
 
             if self.cp_size > 1 and attention_mask is not None and not is_thd_pack:
+                cur_seqlen = int(sequences.size(1))
+                if self._ep_pad_group is not None and os.environ.get("MOLT_EP_CP_PAD_SYNC", "1") == "1":
+                    ep_max_len = torch.tensor(cur_seqlen, device=sequences.device, dtype=torch.long)
+                    dist.all_reduce(ep_max_len, op=dist.ReduceOp.MAX, group=self._ep_pad_group)
+                    ep_pad = int(ep_max_len.item()) - cur_seqlen
+                    if ep_pad > 0:
+                        pad_id = getattr(getattr(self.model, "config", None), "pad_token_id", None) or 0
+                        sequences = F.pad(sequences, (0, ep_pad), value=pad_id)
+                        attention_mask = F.pad(attention_mask, (0, ep_pad), value=0)
+                        if position_ids is not None:
+                            position_ids = F.pad(position_ids, (0, ep_pad), value=0)
+                        if routed_experts is not None:
+                            routed_experts = F.pad(routed_experts, (0, ep_pad), value=-1)
+                        cur_seqlen = int(sequences.size(1))
                 # Align sequence length to a multiple of 16 * cp_size (default) so each CP rank's
                 # local length is divisible by 16 (avoids Triton dual divisible/non-divisible
                 # kernel specializations). Causal attention/GDN never reads trailing pad tokens,
@@ -760,7 +837,7 @@ class BaseModel(nn.Module):
                     align_mult = 16 * self.cp_size if align_env == "1" else int(align_env)
                     if align_mult > 1 and align_mult % (2 * self.cp_size) != 0:
                         align_mult = ((align_mult + 2 * self.cp_size - 1) // (2 * self.cp_size)) * (2 * self.cp_size)
-                    pad = -seqlen % align_mult if align_mult > 1 else 0
+                    pad = -cur_seqlen % align_mult if align_mult > 1 else 0
                     if pad:
                         pad_id = getattr(getattr(self.model, "config", None), "pad_token_id", None) or 0
                         sequences = F.pad(sequences, (0, pad), value=pad_id)
@@ -902,7 +979,7 @@ class BaseModel(nn.Module):
         # R3: replay the rollout's per-token expert selection so the training router
         # picks the same experts (kills routing drift). Ids sharded to this rank's order.
         replay_ctx = nullcontext()
-        if routed_experts is not None:
+        if routed_experts is not None and getattr(self, "_num_routing_gates", 0) > 0:
             from nemo_automodel.components.moe.router_replay import RouterReplay
 
             targets = self._build_routing_targets(routed_experts, indices, cp_forward, pad_to_tokens)

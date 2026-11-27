@@ -217,7 +217,13 @@ def can_use_chunked_head(model: nn.Module, *, return_entropy: bool) -> bool:
     if return_entropy or os.environ.get("MOLT_CHUNKED_LM_HEAD", "1") != "1":
         return False
     head = getattr(model, "lm_head", None)
-    if head is None or not isinstance(head, nn.Linear) or head.bias is not None:
+    if head is None:
+        return False
+    weight = getattr(head, "weight", None)
+    if not torch.is_tensor(weight) or weight.ndim != 2:
+        return False
+    bias = getattr(head, "bias", None)
+    if bias is not None and (not torch.is_tensor(bias) or bias.numel() > 0):
         return False
     if getattr(head, "lora_A", None) is not None or hasattr(head, "base_layer"):
         return False
@@ -254,6 +260,8 @@ def ensure_chunked_head_hook(head: nn.Linear) -> None:
 
     head.forward = forward
     head._molt_chunked_hooked = True
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        print(f"[ChunkedHead] hooked lm_head ({type(head).__name__}, weight={tuple(head.weight.shape)})", flush=True)
 
 
 def chunked_head_log_probs(
@@ -269,9 +277,10 @@ def chunked_head_log_probs(
     weight = head.weight
     if isinstance(weight, DTensor):
         raise RuntimeError("Chunked LM head expects unsharded lm_head.weight after root FSDP forward")
-    if hidden_states.shape[-1] != head.in_features:
+    in_features = int(weight.shape[1])
+    if hidden_states.shape[-1] != in_features:
         raise RuntimeError(
-            f"Chunked LM head expected [..., {head.in_features}] hidden states, got {tuple(hidden_states.shape)}"
+            f"Chunked LM head expected [..., {in_features}] hidden states, got {tuple(hidden_states.shape)}"
         )
     flat_hidden = hidden_states.reshape(-1, hidden_states.shape[-1]).to(weight.dtype)
     flat_ids = labels.reshape(flat_hidden.shape[0], -1)

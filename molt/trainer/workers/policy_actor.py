@@ -402,8 +402,19 @@ class PolicyTrainer:
                     n = "_num_action_tokens" if present[0]["_weights"].get(k) == "token" else "_num_samples"
                     status_mean[k] = sum(s[k] * s[n] for s in present) / sum(s[n] for s in present)
 
+        _prof_total = time.time() - perf_t0
+        if os.environ.get("MOLT_PROFILE_PHASES", "0") == "1" and self.strategy.is_rank_0():
+            _pt = getattr(self, "_phase_timers", {})
+            print(
+                f"[PHASE_PROFILE] total={_prof_total:.3f}s n_mb={int(_pt.get('n_mb',0))} "
+                f"fwd={_pt.get('fwd',0):.3f}s bwd={_pt.get('bwd',0):.3f}s optim={_pt.get('optim',0):.3f}s "
+                f"| fwd_submods: vit={_pt.get('vit',0):.3f}s gdn={_pt.get('gdn',0):.3f}s "
+                f"attn={_pt.get('attn',0):.3f}s moe={_pt.get('moe',0):.3f}s lm_head={_pt.get('lm_head',0):.3f}s",
+                flush=True,
+            )
+            self._phase_timers = {}
         status_mean.update(
-            self.strategy.compute_perf_metrics(self._mfu, local_seq_count, local_token_sum, time.time() - perf_t0)
+            self.strategy.compute_perf_metrics(self._mfu, local_seq_count, local_token_sum, _prof_total)
         )
         return status_mean
 
@@ -418,6 +429,39 @@ class PolicyTrainer:
         prompt_token_counts: Optional[torch.Tensor] = None,
     ) -> Dict[str, object]:
         self.actor.train()
+        _prof = os.environ.get("MOLT_PROFILE_PHASES", "0") == "1" and self.strategy.is_rank_0()
+        _t_fwd0 = time.perf_counter()
+        if _prof:
+            _pt = self.__dict__.setdefault("_phase_timers", {})
+            _pt["n_mb"] = _pt.get("n_mb", 0) + 1
+            if not getattr(self, "_submod_hooks_installed", False):
+                self._submod_hooks_installed = True
+                def _hook(cat):
+                    st = {}
+                    def _pre(m, inp):
+                        if torch.is_grad_enabled():
+                            torch.cuda.synchronize()
+                            st["t"] = time.perf_counter()
+                    def _post(m, inp, out):
+                        if "t" in st:
+                            torch.cuda.synchronize()
+                            t0 = st.pop("t")
+                            p = self.__dict__.setdefault("_phase_timers", {})
+                            p[cat] = p.get(cat, 0.0) + (time.perf_counter() - t0)
+                    return _pre, _post
+                for nm, mod in self.actor.model.named_modules():
+                    if nm.endswith(".visual") or nm == "visual":
+                        a, b = _hook("vit"); mod.register_forward_pre_hook(a); mod.register_forward_hook(b)
+                    elif nm.endswith(".linear_attn"):
+                        a, b = _hook("gdn"); mod.register_forward_pre_hook(a); mod.register_forward_hook(b)
+                    elif nm.endswith(".self_attn"):
+                        a, b = _hook("attn"); mod.register_forward_pre_hook(a); mod.register_forward_hook(b)
+                    elif nm.endswith(".mlp") and ".layers." in nm:
+                        a, b = _hook("moe"); mod.register_forward_pre_hook(a); mod.register_forward_hook(b)
+                    elif nm == "lm_head" or nm.endswith(".lm_head"):
+                        a, b = _hook("lm_head"); mod.register_forward_pre_hook(a); mod.register_forward_hook(b)
+            torch.cuda.synchronize()
+            _t_fwd0 = time.perf_counter()
 
         sequences = experience.sequences
         action_mask = experience.action_mask
@@ -596,6 +640,11 @@ class PolicyTrainer:
         # already normalizes over the whole optimizer-step batch, so the loss
         # must NOT be re-divided by the accumulation count (scale_loss_by_
         # accumulation=False) — same contract as the SFT trainer.
+        if _prof:
+            torch.cuda.synchronize()
+            _pt = self.__dict__.setdefault("_phase_timers", {})
+            _pt["fwd"] = _pt.get("fwd", 0.0) + (time.perf_counter() - _t_fwd0)
+            _t_bwd0 = time.perf_counter()
         try:
             self.strategy.backward(
                 total_loss,
@@ -611,6 +660,10 @@ class PolicyTrainer:
             )
         finally:
             cp_context_stack.close()
+        if _prof:
+            torch.cuda.synchronize()
+            _pt["bwd"] = _pt.get("bwd", 0.0) + (time.perf_counter() - _t_bwd0)
+            _t_opt0 = time.perf_counter()
 
         # The window loop owns the optimizer-step boundary (is_optimizer_step) for
         # every batching mode — grad-accum, dynamic token-budget, and
@@ -620,6 +673,9 @@ class PolicyTrainer:
             self.strategy.optimizer_step(
                 self.actor_optim, self.actor, self.actor_scheduler, name="actor", accumulate=False
             )
+        if _prof:
+            torch.cuda.synchronize()
+            _pt["optim"] = _pt.get("optim", 0.0) + (time.perf_counter() - _t_opt0)
 
         # Stage 6: collect weighted metrics from this microbatch.
         metrics = {"policy_loss": reported_actor_loss.detach()}
@@ -807,8 +863,21 @@ class PolicyTrainer:
                 # params the final vLLM value is identical to the old forced-bf16 path
                 # (the cast just happens on the receiver); the only cost is ~2x transfer
                 # bytes for fp32 masters — negligible next to the broadcast lock-wait.
+                target_dtype = hf_weight.dtype
+                if (
+                    os.environ.get("MOLT_REFIT_BF16_BULK", "0") == "1"
+                    and hf_weight.dtype == torch.float32
+                    and hf_weight.ndim >= 2
+                    and not any(
+                        k in hf_name
+                        for k in (".mlp.gate.", ".router.", "dt_bias", "A_log", "norm", "shared_expert_gate")
+                    )
+                    and not (os.environ.get("MOLT_FP32_LM_HEAD", "0") == "1" and "lm_head" in hf_name)
+                ):
+                    target_dtype = torch.bfloat16
                 hf_weight = hf_weight.to(
                     device=torch.device("cuda", torch.cuda.current_device()),
+                    dtype=target_dtype,
                     non_blocking=True,
                 ).contiguous()
                 nbytes = hf_weight.numel() * hf_weight.element_size()
