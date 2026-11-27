@@ -273,6 +273,27 @@ class PolicyTrainer:
         pbar.set_postfix(short_status)
 
     def policy_train(self, kl_ctl: float):
+        # MOLT_TORCH_PROFILE_STEP=N: wrap the N-th (1-based) policy_train call in torch.profiler and
+        # write a CUDA-time kernel table per rank (+ rank-0 chrome trace) to MOLT_TORCH_PROFILE_DIR.
+        self._policy_train_calls = getattr(self, "_policy_train_calls", 0) + 1
+        prof_step = int(os.environ.get("MOLT_TORCH_PROFILE_STEP", "0") or "0")
+        if prof_step <= 0 or self._policy_train_calls != prof_step:
+            return self._policy_train(kl_ctl)
+        out_dir = os.environ.get("MOLT_TORCH_PROFILE_DIR", "/tmp/molt-torch-profile")
+        os.makedirs(out_dir, exist_ok=True)
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        acts = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+        with torch.profiler.profile(activities=acts, record_shapes=False) as prof:
+            result = self._policy_train(kl_ctl)
+            torch.cuda.synchronize()
+        table = prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=80, max_name_column_width=90)
+        with open(os.path.join(out_dir, f"kernels_rank{rank}.txt"), "w") as f:
+            f.write(table)
+        if rank == 0:
+            prof.export_chrome_trace(os.path.join(out_dir, "trace_rank0.json"))
+        return result
+
+    def _policy_train(self, kl_ctl: float):
         # replay buffer may be empty at first, we should rebuild at each training
         if self.args.train.dynamic_batch_enable:
             self.replay_buffer.setup_dynamic_batch(self.strategy)

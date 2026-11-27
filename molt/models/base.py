@@ -494,24 +494,56 @@ class BaseModel(nn.Module):
                 ModelParallelizer._use_full_layer_activation_checkpointing = lambda self, model: True
             except Exception:
                 _fsdp_parallelizer_cls = None
+        # Partial activation checkpointing: MOLT_PARTIAL_AC_STRIDE=N checkpoints every N-th
+        # decoder layer; MOLT_AC_NUM_LAYERS=K checkpoints K evenly spaced layers (K=0 -> none).
+        # Covers both the dense full-layer path and the MoE parallelizer's apply_ac.
         _partial_ac_stride = int(os.environ.get("MOLT_PARTIAL_AC_STRIDE", "0") or "0")
+        _ac_num_layers = os.environ.get("MOLT_AC_NUM_LAYERS", "")
+        _partial_ac = _partial_ac_stride > 1 or _ac_num_layers != ""
+
+        def _ac_kept(n_layers: int) -> set:
+            if _ac_num_layers != "":
+                k = min(int(_ac_num_layers), n_layers)
+                return {int(i * n_layers / k) for i in range(k)} if k > 0 else set()
+            return {i for i in range(n_layers) if i % _partial_ac_stride == 0}
+
+        def _log_partial_ac(kind: str, kept: int, total: int) -> None:
+            if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                print(f"[PartialAC] {kind}: checkpointing {kept}/{total} decoder layers", flush=True)
+
         _orig_apply_full_ac = None
         _ac_mod = None
-        if _partial_ac_stride > 1:
-            try:
-                import nemo_automodel.components.distributed.activation_checkpointing as _ac_mod
-                import nemo_automodel.components.distributed.parallelizer as _par_mod
-                _orig_apply_full_ac = _ac_mod.apply_full_layer_checkpointing_to_layers
-                def _strided_full_ac(model, layers, *a, **kw):
-                    kept = [ly for i, ly in enumerate(layers) if i % _partial_ac_stride == 0]
-                    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-                        print(f"[PartialAC] stride={_partial_ac_stride}: checkpointing {len(kept)}/{len(layers)} layers", flush=True)
-                    return _orig_apply_full_ac(model, kept, *a, **kw)
-                _ac_mod.apply_full_layer_checkpointing_to_layers = _strided_full_ac
-                _par_mod.apply_full_layer_checkpointing_to_layers = _strided_full_ac
-            except Exception as exc:
-                print(f"[PartialAC] hook skipped: {exc}", flush=True)
-                _orig_apply_full_ac = None
+        _moe_par_mod = None
+        _orig_moe_apply_ac = None
+        if _partial_ac:
+            import nemo_automodel.components.distributed.activation_checkpointing as _ac_mod
+            import nemo_automodel.components.distributed.parallelizer as _par_mod
+            import nemo_automodel.components.moe.parallelizer as _moe_par_mod
+            from nemo_automodel.shared.model_utils import iter_transformer_and_mtp_blocks
+
+            _orig_apply_full_ac = _ac_mod.apply_full_layer_checkpointing_to_layers
+
+            def _partial_full_ac(model, layers, *a, **kw):
+                keep = _ac_kept(len(layers))
+                kept = [ly for i, ly in enumerate(layers) if i in keep]
+                _log_partial_ac("dense", len(kept), len(layers))
+                return _orig_apply_full_ac(model, kept, *a, **kw)
+
+            _ac_mod.apply_full_layer_checkpointing_to_layers = _partial_full_ac
+            _par_mod.apply_full_layer_checkpointing_to_layers = _partial_full_ac
+
+            _orig_moe_apply_ac = _moe_par_mod.apply_ac
+
+            def _partial_moe_apply_ac(model, *a, **kw):
+                blocks = [blk for _, _, blk in iter_transformer_and_mtp_blocks(model)]
+                keep = _ac_kept(len(blocks))
+                for i, blk in enumerate(blocks):
+                    if i not in keep:
+                        blk._nemo_disable_activation_checkpointing = True
+                _log_partial_ac("moe", len(keep), len(blocks))
+                return _orig_moe_apply_ac(model, *a, **kw)
+
+            _moe_par_mod.apply_ac = _partial_moe_apply_ac
         try:
             self.model = ModelCls.from_pretrained(
                 pretrain_or_model,
@@ -536,6 +568,8 @@ class BaseModel(nn.Module):
                 _ac_mod.apply_full_layer_checkpointing_to_layers = _orig_apply_full_ac
                 import nemo_automodel.components.distributed.parallelizer as _par_mod
                 _par_mod.apply_full_layer_checkpointing_to_layers = _orig_apply_full_ac
+            if _moe_par_mod is not None:
+                _moe_par_mod.apply_ac = _orig_moe_apply_ac
         # An unmatched --*.lora_target_modules leaves every parameter frozen (AutoModel freezes
         # the base before patching); fail instead of training nothing.
         if self.peft_config is not None and not any(p.requires_grad for p in self.model.parameters()):

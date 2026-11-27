@@ -360,14 +360,19 @@ class FsdpStrategy:
 
             optimizer = build_automodel_muon_optimizer(train_model, cfg["muon"], adam, self.device_mesh)
         elif kind == "adam":
+            # MOLT_ADAMW_IMPL: loop (default, per-parameter kernels) | foreach | fused. The CPU
+            # offload path builds its own CPU optimizer, so this only affects the GPU step.
+            impl = os.environ.get("MOLT_ADAMW_IMPL", "loop")
+            if impl not in ("loop", "foreach", "fused"):
+                raise ValueError(f"MOLT_ADAMW_IMPL must be loop|foreach|fused, got {impl!r}")
             optimizer = torch.optim.AdamW(
                 params,
                 lr=adam["lr"],
                 betas=tuple(adam["betas"]),
                 eps=adam["eps"],
                 weight_decay=adam["weight_decay"],
-                foreach=False,
-                fused=False,
+                foreach=impl == "foreach",
+                fused=impl == "fused" and not self.offload_optimizer,
             )
         else:
             raise ValueError(f"Unsupported optimizer: {kind}")
@@ -486,7 +491,7 @@ class FsdpStrategy:
                         ep_axis_name=(
                             "ep" if self.moe_mesh is not None and "ep" in self.moe_mesh.mesh_dim_names else None
                         ),
-                        foreach=False,
+                        foreach=os.environ.get("MOLT_ADAMW_IMPL", "loop") != "loop",
                         num_label_tokens=None,
                         dp_group_size=getattr(self, "dp_cp_size", self.dp_size),
                     )
