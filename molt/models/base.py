@@ -1416,16 +1416,16 @@ def _make_sac_attn_full_ac(ac_mod):
         for layer in layers:
             if "Vision" in type(layer).__name__:
                 continue
-            if getattr(layer, "self_attn", None) is not None and getattr(layer, "mlp", None) is not None:
-                layer.self_attn = checkpoint_wrapper(
-                    layer.self_attn,
-                    checkpoint_impl=CheckpointImpl.NO_REENTRANT,
-                    context_fn=attn_ctx_fn,
-                    preserve_rng_state=False,
-                )
-                layer.mlp = checkpoint_wrapper(
-                    layer.mlp, checkpoint_impl=CheckpointImpl.NO_REENTRANT, preserve_rng_state=False
-                )
+            if getattr(layer, "self_attn", None) is not None:
+                if not isinstance(layer, ac_mod.CheckpointWrapper):
+                    wrapped = checkpoint_wrapper(
+                        layer,
+                        checkpoint_impl=CheckpointImpl.NO_REENTRANT,
+                        context_fn=attn_ctx_fn,
+                        preserve_rng_state=False,
+                    )
+                    if not ac_mod._replace_child_module(model, layer, wrapped):
+                        raise RuntimeError("Could not replace full-attn layer with SDPA-only SAC wrapper.")
                 n_attn_saved += 1
             else:
                 full_ac_layers.append(layer)
