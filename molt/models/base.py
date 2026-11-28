@@ -567,24 +567,36 @@ class BaseModel(nn.Module):
                 return True
 
             def _partial_full_ac(model, layers, *a, **kw):
-                # Filter out ViT vision encoder blocks (freeze_vision_tower runs AFTER apply_ac!)
-                # so MOLT_AC_NUM_LAYERS=K and MOLT_AC_MLP_ONLY count ONLY LLM decoder layers.
+                # Partition ViT vision encoder blocks from LLM decoder blocks (freeze_vision_tower
+                # runs AFTER apply_ac!). ViT blocks ALWAYS stay full-AC'd (skipping them leaks
+                # 28-48 GiB of visual activations on 100K+ multi-turn rollouts), while
+                # MOLT_AC_NUM_LAYERS=K and MOLT_AC_MLP_ONLY count ONLY LLM decoder layers.
+                vision_layers = [ly for ly in layers if "Vision" in type(ly).__name__]
                 llm_layers = [ly for ly in layers if "Vision" not in type(ly).__name__]
                 target = llm_layers if llm_layers else list(layers)
                 if _ac_mlp_only and _ac_num_layers == "" and _partial_ac_stride <= 1:
                     n_mlp = sum(1 for ly in target if _wrap_mlp_ac(ly))
                     if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-                        print(f"[PartialAC] dense: MLP-only AC on {n_mlp}/{len(target)} decoder layers (0% Attn/GDN recompute)", flush=True)
-                    return None
+                        print(
+                            f"[PartialAC] dense: MLP-only AC on {n_mlp}/{len(target)} decoder layers "
+                            f"(+ {len(vision_layers)} ViT full AC)",
+                            flush=True,
+                        )
+                    return _orig_apply_full_ac(model, vision_layers, *a, **kw) if vision_layers else None
                 keep = _ac_kept(len(target))
                 kept = [ly for i, ly in enumerate(target) if i in keep]
                 if _ac_mlp_only:
                     n_mlp = sum(1 for i, ly in enumerate(target) if i not in keep and _wrap_mlp_ac(ly))
                     if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-                        print(f"[PartialAC] dense: hybrid {len(kept)} full/SAC + {n_mlp} MLP-only / {len(target)} decoder layers", flush=True)
+                        print(
+                            f"[PartialAC] dense: hybrid {len(kept)} full/SAC + {n_mlp} MLP-only / "
+                            f"{len(target)} decoder layers (+ {len(vision_layers)} ViT full AC)",
+                            flush=True,
+                        )
                 else:
                     _log_partial_ac("dense", len(kept), len(target))
-                return _orig_apply_full_ac(model, kept, *a, **kw) if kept else None
+                all_ac = vision_layers + kept
+                return _orig_apply_full_ac(model, all_ac, *a, **kw) if all_ac else None
 
             _ac_mod.apply_full_layer_checkpointing_to_layers = _partial_full_ac
             _par_mod.apply_full_layer_checkpointing_to_layers = _partial_full_ac
@@ -1411,12 +1423,18 @@ def _make_sac_attn_full_ac(ac_mod):
     def apply(model, layers):
         save_ops.update(attention_save_ops())
         attn_ctx_fn = functools.partial(ac_mod.transformer_engine_attention_backend_snapshot_context_fn, contexts)
+        sac_limit_raw = os.environ.get("MOLT_SAC_NUM_LAYERS", "").strip()
+        sac_limit = int(sac_limit_raw) if sac_limit_raw else None
         full_ac_layers = []
         n_attn_saved = 0
+        n_vit_full = 0
         for layer in layers:
             if "Vision" in type(layer).__name__:
+                # Always keep ViT blocks full-AC'd (never drop them — 28-48 GiB visual activation savings!)
+                full_ac_layers.append(layer)
+                n_vit_full += 1
                 continue
-            if getattr(layer, "self_attn", None) is not None:
+            if getattr(layer, "self_attn", None) is not None and (sac_limit is None or n_attn_saved < sac_limit):
                 if not isinstance(layer, ac_mod.CheckpointWrapper):
                     wrapped = checkpoint_wrapper(
                         layer,
@@ -1432,7 +1450,7 @@ def _make_sac_attn_full_ac(ac_mod):
         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
             print(
                 f"[SAC] {n_attn_saved} full-attn layers SDPA-only SAC (~1GiB/L) + "
-                f"{len(full_ac_layers)} GDN layers full AC",
+                f"{len(full_ac_layers) - n_vit_full} LLM + {n_vit_full} ViT layers full AC",
                 flush=True,
             )
         if full_ac_layers:
