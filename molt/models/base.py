@@ -479,6 +479,10 @@ class BaseModel(nn.Module):
                 # backends globally; under CP it defaults to [FLASH, EFFICIENT], so the backend
                 # set must be widened here as well as prioritised in forward().
                 backend_kwarg["sdpa_method"] = [b.lower() for b in _CP_SDPA_BACKENDS[cp_sdpa]]
+                if cp_sdpa == "fa3":
+                    from molt.models.fa3 import install_cp_ring_fa3
+
+                    install_cp_ring_fa3()
             if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
                 print(
                     f"[Attn] AutoModel custom backend={backend_attn}; config attn_implementation=sdpa; "
@@ -536,6 +540,18 @@ class BaseModel(nn.Module):
         _ac_mod = None
         _moe_par_mod = None
         _orig_moe_apply_ac = None
+        # MOLT_SAC_SAVE_ATTN=1: dense full-layer AC keeps the attention kernel outputs (out + LSE,
+        # ~Hq*D*2 bytes/token/attention layer) so recompute skips the attention forward (and the
+        # CP ring's KV rotation); everything else in the layer is still recomputed.
+        _true_apply_full_ac = None
+        if os.environ.get("MOLT_SAC_SAVE_ATTN", "0") == "1":
+            import nemo_automodel.components.distributed.activation_checkpointing as _ac_mod
+            import nemo_automodel.components.distributed.parallelizer as _par_mod
+
+            _true_apply_full_ac = _ac_mod.apply_full_layer_checkpointing_to_layers
+            _sac_apply = _make_sac_attn_full_ac(_ac_mod)
+            _ac_mod.apply_full_layer_checkpointing_to_layers = _sac_apply
+            _par_mod.apply_full_layer_checkpointing_to_layers = _sac_apply
         if _partial_ac:
             import nemo_automodel.components.distributed.activation_checkpointing as _ac_mod
             import nemo_automodel.components.distributed.parallelizer as _par_mod
@@ -585,10 +601,11 @@ class BaseModel(nn.Module):
         finally:
             if _fsdp_parallelizer_cls is not None and _orig_full_layer_ac is not None:
                 _fsdp_parallelizer_cls._use_full_layer_activation_checkpointing = _orig_full_layer_ac
-            if _ac_mod is not None and _orig_apply_full_ac is not None:
-                _ac_mod.apply_full_layer_checkpointing_to_layers = _orig_apply_full_ac
+            _restore_full_ac = _true_apply_full_ac or _orig_apply_full_ac
+            if _ac_mod is not None and _restore_full_ac is not None:
+                _ac_mod.apply_full_layer_checkpointing_to_layers = _restore_full_ac
                 import nemo_automodel.components.distributed.parallelizer as _par_mod
-                _par_mod.apply_full_layer_checkpointing_to_layers = _orig_apply_full_ac
+                _par_mod.apply_full_layer_checkpointing_to_layers = _restore_full_ac
             if _moe_par_mod is not None:
                 _moe_par_mod.apply_ac = _orig_moe_apply_ac
         # An unmatched --*.lora_target_modules leaves every parameter frozen (AutoModel freezes
@@ -603,6 +620,8 @@ class BaseModel(nn.Module):
         # re-derive from the loaded class so the forward picks the right pack style.
         self._packing_style = "automodel" if is_automodel_custom_model(self.model) else "hf"
         configure_nemo_moe_aux_loss(self.model, moe_aux_loss_coef)
+        if os.environ.get("MOLT_MOE_FUSED_NORMS"):
+            _install_fused_moe_norms(self.model, os.environ["MOLT_MOE_FUSED_NORMS"])
         if os.environ.get("MOLT_FP32_RESIDUAL", "0") == "1":
             _install_fp32_residual(self.model)
         if routing_replay:
@@ -1112,7 +1131,88 @@ class BaseModel(nn.Module):
 _CP_SDPA_BACKENDS = {
     "cudnn": ("CUDNN_ATTENTION", "FLASH_ATTENTION", "EFFICIENT_ATTENTION"),
     "flash": ("FLASH_ATTENTION", "EFFICIENT_ATTENTION"),
+    # FLASH-priority with the CP ring's flash kernels routed to FA3 (molt.models.fa3).
+    "fa3": ("FLASH_ATTENTION", "EFFICIENT_ATTENTION"),
 }
+
+
+def _install_fused_moe_norms(model: nn.Module, mode: str) -> None:
+    """``MOLT_MOE_FUSED_NORMS``: swap the eager fp32 norms of AutoModel's Qwen3.5/3.6 MoE model for fused kernels.
+
+    The dense Qwen3.5 model already uses AutoModel's compiled ``Qwen3_5Fused*`` norms; the MoE model keeps HF's
+    eager ``Qwen3_5MoeRMSNormGated`` (GatedDeltaNet output norm) and ``Qwen3NextRMSNorm`` (q/k norms), whose
+    unfused fp32 casts/pow/mean/mul (and their backward) dominate the MoE elementwise time. Classes are swapped
+    in place, so parameters and FSDP sharding are untouched.
+
+    * ``compiled``: AutoModel's ``Qwen3_5FusedRMSNormGated`` / ``Qwen3_5FusedRMSNorm`` (same rounding as eager).
+    * ``fla``: FLA's Triton ``rms_norm_gated`` for the gated norm (fp32 throughout; vLLM's kernel is the same
+      design) plus the compiled ``Qwen3_5FusedRMSNorm``.
+    """
+    from nemo_automodel.components.models.qwen3_5.layers import Qwen3_5FusedRMSNorm, Qwen3_5FusedRMSNormGated
+    from nemo_automodel.components.models.qwen3_next.layers import Qwen3NextRMSNorm
+    from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeRMSNormGated
+
+    if mode == "compiled":
+        gated_cls = Qwen3_5FusedRMSNormGated
+    elif mode == "fla":
+        gated_cls = type("FlaRMSNormGated", (Qwen3_5MoeRMSNormGated,), {"forward": _fla_rms_norm_gated_forward})
+    else:
+        raise ValueError(f"MOLT_MOE_FUSED_NORMS={mode!r}; expected 'compiled' or 'fla'")
+    counts = {"gated": 0, "rms": 0}
+    for module in model.modules():
+        if type(module) is Qwen3_5MoeRMSNormGated:
+            module.__class__ = gated_cls
+            counts["gated"] += 1
+        elif type(module) is Qwen3NextRMSNorm:
+            module.__class__ = Qwen3_5FusedRMSNorm
+            counts["rms"] += 1
+    if not counts["gated"]:
+        raise RuntimeError("MOLT_MOE_FUSED_NORMS: model has no Qwen3_5MoeRMSNormGated module to replace")
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        print(f"[FusedNorms] mode={mode}: {counts['gated']} gated norms, {counts['rms']} RMSNorms", flush=True)
+
+
+def _fla_rms_norm_gated_forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    from fla.modules.fused_norm_gate import rms_norm_gated
+
+    return rms_norm_gated(hidden_states, gate, self.weight, None, activation="swish", eps=self.variance_epsilon)
+
+
+def _make_sac_attn_full_ac(ac_mod):
+    """AutoModel's ``apply_full_layer_checkpointing_to_layers`` with a selective policy saving attention outputs."""
+    import functools
+
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl, checkpoint_wrapper
+    from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
+
+    from molt.models.fa3 import attention_save_ops
+
+    def policy(ctx, func, *args, **kwargs):
+        return CheckpointPolicy.MUST_SAVE if func in save_ops else CheckpointPolicy.PREFER_RECOMPUTE
+
+    def contexts():
+        f1, r1 = ac_mod.sdpa_backend_snapshot_context_fn()
+        f2, r2 = create_selective_checkpoint_contexts(policy)
+        return _nested_ctx(f1, f2), _nested_ctx(r1, r2)
+
+    save_ops: set = set()
+
+    def apply(model, layers):
+        save_ops.update(attention_save_ops())
+        context_fn = functools.partial(ac_mod.transformer_engine_attention_backend_snapshot_context_fn, contexts)
+        for index, layer in enumerate(layers):
+            if isinstance(layer, ac_mod.CheckpointWrapper):
+                continue
+            wrapped = checkpoint_wrapper(
+                layer, checkpoint_impl=CheckpointImpl.NO_REENTRANT, context_fn=context_fn, preserve_rng_state=True
+            )
+            if not ac_mod._replace_child_module(model, layer, wrapped):
+                raise RuntimeError(f"Could not replace layer {index} with an activation checkpoint wrapper.")
+            layers[index] = wrapped
+        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+            print(f"[SAC] {len(layers)} layers save attention outputs: {sorted(str(o) for o in save_ops)}", flush=True)
+
+    return apply
 
 
 def _cp_sdpa_backend_ctx():

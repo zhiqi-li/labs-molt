@@ -43,6 +43,11 @@ def ensure_blockdiag_cp_varlen_configured() -> None:
 
         attn_backend = os.environ.get("MOLT_BLOCKDIAG_ATTN_BACKEND", "flash")
         kv_exchange = os.environ.get("MOLT_BLOCKDIAG_KV_EXCHANGE", "allgather")
+        if attn_backend == "fa3":
+            from molt.models.fa3 import install_blockdiag_fa3
+
+            install_blockdiag_fa3()
+            attn_backend = "flash"
         configure_cp_varlen(attn_backend=attn_backend, kv_exchange=kv_exchange)
         _CP_VARLEN_CONFIGURED = True
     except ImportError:

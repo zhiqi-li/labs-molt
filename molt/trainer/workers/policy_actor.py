@@ -1234,14 +1234,19 @@ class PolicyModelActor(BaseModelActor):
         still drains the replay buffer, so it does not accumulate across the frozen
         steps while the critic keeps training on the same rollouts.
         """
-        torch.cuda.empty_cache()
+        # MOLT_SKIP_EMPTY_CACHE=1 keeps the caching allocator's segments across steps (no first-touch
+        # re-allocation stalls); only for trainer GPUs that share memory with nothing else.
+        flush = os.environ.get("MOLT_SKIP_EMPTY_CACHE", "0") != "1"
+        if flush:
+            torch.cuda.empty_cache()
         status = {}
         with self._pause_gc_during_train():
             if train:
                 self.actor.train()
                 status = self.trainer.policy_train(kl_ctl)
             self.trainer.replay_buffer.clear()
-        torch.cuda.empty_cache()
+        if flush:
+            torch.cuda.empty_cache()
         torch.cuda.synchronize()
         return status
 
