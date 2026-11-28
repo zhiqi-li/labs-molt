@@ -488,11 +488,15 @@ class SamplesGenerator:
         truncate_length = generate_kwargs.get("max_len", 2048)
         n_samples = generate_kwargs.get("n_samples_per_prompt", self.args.rollout.n_samples_per_prompt)
 
+        pin_engines = os.environ.get("MOLT_DIRECT_ENGINE_PINNED", "").strip() == "1"
+        num_engines = getattr(self.args.vllm, "num_engines", None) if pin_engines else None
+
         t0 = time.monotonic()
         logger.info(
             f"[eval-dispatch] start: total={scheduler.total_items} max_inflight={scheduler.max_inflight} "
             f"caps={scheduler.profile_caps} profiles={scheduler.total_per_profile} "
-            f"duration_map_entries={len(duration_map)} runners={len(self.agent_runners)}"
+            f"duration_map_entries={len(duration_map)} runners={len(self.agent_runners)} "
+            f"pinned_engines={num_engines}"
         )
 
         actor_inflight = [0] * len(self.agent_runners)
@@ -508,7 +512,9 @@ class SamplesGenerator:
                 item = scheduler.next_dispatchable()
                 if item is None:
                     break
-                runner_idxs, self._rr = pick_least_loaded_runners(n_samples, actor_inflight, self._rr)
+                runner_idxs, self._rr = pick_least_loaded_runners(
+                    n_samples, actor_inflight, self._rr, num_engines=num_engines
+                )
                 group_id = uuid4().hex
                 parts = [
                     self.agent_runners[idx].run_group.remote(

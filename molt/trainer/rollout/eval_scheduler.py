@@ -245,17 +245,41 @@ def pick_least_loaded_runners(
     n_samples: int,
     actor_inflight: List[int],
     rr_cursor: int,
+    *,
+    num_engines: Optional[int] = None,
 ) -> Tuple[List[int], int]:
-    """Select ``n_samples`` runner indices with minimum in-flight count (RR tie-break)."""
+    """Select ``n_samples`` runner indices minimizing engine load then actor load (RR tie-break).
+
+    When ``num_engines`` is set (matching ``MOLT_DIRECT_ENGINE_PINNED=1`` where runner ``i``
+    is pinned to engine ``i % num_engines``), strictly balances active episodes across all
+    vLLM engines so ``max(engine_load) - min(engine_load) <= 1`` at all times, preventing
+    consistent_hash black-hole KV preemption snowballs while preserving 100% session stickiness.
+    """
     num_actors = len(actor_inflight)
     if num_actors <= 0:
         raise ValueError("actor_inflight must be non-empty")
+    eng_loads: Optional[List[int]] = None
+    if num_engines is not None and num_engines > 0:
+        eng_loads = [0] * num_engines
+        for i, cnt in enumerate(actor_inflight):
+            eng_loads[i % num_engines] += cnt
     chosen: List[int] = []
     for _ in range(n_samples):
-        best_idx = min(
-            range(num_actors),
-            key=lambda i: (actor_inflight[i], (i - rr_cursor) % num_actors),
-        )
+        if eng_loads is not None:
+            best_idx = min(
+                range(num_actors),
+                key=lambda i: (
+                    eng_loads[i % num_engines],
+                    actor_inflight[i],
+                    (i - rr_cursor) % num_actors,
+                ),
+            )
+            eng_loads[best_idx % num_engines] += 1
+        else:
+            best_idx = min(
+                range(num_actors),
+                key=lambda i: (actor_inflight[i], (i - rr_cursor) % num_actors),
+            )
         actor_inflight[best_idx] += 1
         chosen.append(best_idx)
         rr_cursor = (best_idx + 1) % num_actors

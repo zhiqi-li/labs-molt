@@ -40,6 +40,7 @@ def _ray_runtime_env_vars():
         "MOLT_RENDER_CACHE",
         "MOLT_AGENT_RUNNER_RESOURCE",
         "MOLT_DIRECT_ENGINE_ROUTING",
+        "MOLT_DIRECT_ENGINE_PINNED",
         "MOLT_VLLM_SPEC_METHOD",
         "MOLT_VLLM_SPEC_TOKENS",
         "MOLT_VLLM_SPEC_SUFFIX_DEPTH",

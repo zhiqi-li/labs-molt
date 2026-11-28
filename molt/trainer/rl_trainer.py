@@ -654,13 +654,23 @@ class GenerateSamplesActor:
         env_resource = os.environ.get("MOLT_AGENT_RUNNER_RESOURCE", "").strip()
         if env_resource:
             runner_opts["resources"] = {env_resource: 1}
+        pin_engines = (
+            os.environ.get("MOLT_DIRECT_ENGINE_PINNED", "").strip() == "1"
+            and isinstance(router_url, (list, tuple))
+            and len(router_url) > 0
+        )
+        if pin_engines:
+            logger.info(
+                f"[eval-routing] MOLT_DIRECT_ENGINE_PINNED=1: pinning {num_runners} runners "
+                f"evenly across {len(router_url)} vLLM engines"
+            )
         agent_runners = [
             AgentRunnerActor.options(**runner_opts).remote(
                 strategy.args.train.agent_path,
-                router_url,
+                [router_url[i % len(router_url)]] if pin_engines else router_url,
                 model_path=pretrain,
             )
-            for _ in range(num_runners)
+            for i in range(num_runners)
         ]
         ray.get([r.ready.remote() for r in agent_runners])
         self.samples_generator = SamplesGenerator(
