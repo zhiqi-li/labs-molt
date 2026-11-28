@@ -48,6 +48,11 @@ def ensure_blockdiag_cp_varlen_configured() -> None:
 
             install_blockdiag_fa3()
             attn_backend = "flash"
+        elif attn_backend == "cudnn":
+            from molt.models.b200_attn import install_blockdiag_cudnn
+
+            install_blockdiag_cudnn()
+            attn_backend = "flash"
         configure_cp_varlen(attn_backend=attn_backend, kv_exchange=kv_exchange)
         _CP_VARLEN_CONFIGURED = True
     except ImportError:

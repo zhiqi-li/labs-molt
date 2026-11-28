@@ -90,9 +90,8 @@ def _resolve_custom_backend_attn(
     attn_implementation: str, packing_samples: bool, *, is_vlm: bool = False, cp_size: int = 1
 ) -> str:
     if packing_samples:
-        if is_vlm and cp_size > 1:
-            # Qwen3.5 VLM block-diagonal CP packing requires AutoModel's sdpa backend
-            # (which routes through blockdiag_cp FlashAttention varlen kernels).
+        if is_vlm and (cp_size > 1 or os.environ.get("MOLT_VLM_CP1_PACK", "0") == "1"):
+            # Qwen3.5 VLM block-diagonal CP (or CP=1 packed cuDNN) packing requires AutoModel's sdpa backend.
             return "sdpa"
         if attn_implementation == "te":
             return "te"
@@ -474,7 +473,7 @@ class BaseModel(nn.Module):
             attn_for_from_pretrained = "sdpa"
             backend_kwarg = {"backend": BackendConfig(**backend_cfg)}
             cp_sdpa = os.environ.get("MOLT_CP_SDPA_BACKEND", "")
-            if cp_sdpa and self.cp_size > 1:
+            if cp_sdpa:
                 # AutoModel wraps every forward in sdpa_kernel(sdpa_method) and sets the same
                 # backends globally; under CP it defaults to [FLASH, EFFICIENT], so the backend
                 # set must be widened here as well as prioritised in forward().
@@ -524,7 +523,8 @@ class BaseModel(nn.Module):
         # Covers both the dense full-layer path and the MoE parallelizer's apply_ac.
         _partial_ac_stride = int(os.environ.get("MOLT_PARTIAL_AC_STRIDE", "0") or "0")
         _ac_num_layers = os.environ.get("MOLT_AC_NUM_LAYERS", "")
-        _partial_ac = _partial_ac_stride > 1 or _ac_num_layers != ""
+        _ac_mlp_only = os.environ.get("MOLT_AC_MLP_ONLY", "0") == "1"
+        _partial_ac = _partial_ac_stride > 1 or _ac_num_layers != "" or _ac_mlp_only
 
         def _ac_kept(n_layers: int) -> set:
             if _ac_num_layers != "":
@@ -537,21 +537,26 @@ class BaseModel(nn.Module):
                 print(f"[PartialAC] {kind}: checkpointing {kept}/{total} decoder layers", flush=True)
 
         _orig_apply_full_ac = None
+        _true_apply_full_ac = None
+        _true_moe_apply_ac = None
         _ac_mod = None
         _moe_par_mod = None
         _orig_moe_apply_ac = None
-        # MOLT_SAC_SAVE_ATTN=1: dense full-layer AC keeps the attention kernel outputs (out + LSE,
-        # ~Hq*D*2 bytes/token/attention layer) so recompute skips the attention forward (and the
-        # CP ring's KV rotation); everything else in the layer is still recomputed.
-        _true_apply_full_ac = None
+        # MOLT_SAC_SAVE_ATTN=1: full-attention SDPA/FA3-only Selective AC saves attention kernel
+        # outputs (~0.8-1.0 GiB/layer) on full-attention layers (skipping O(S^2) recompute) while
+        # keeping GDN and ViT blocks on standard full-layer AC (FSDP2-safe for dense + MoE).
         if os.environ.get("MOLT_SAC_SAVE_ATTN", "0") == "1":
             import nemo_automodel.components.distributed.activation_checkpointing as _ac_mod
             import nemo_automodel.components.distributed.parallelizer as _par_mod
+            import nemo_automodel.components.moe.parallelizer as _moe_par_mod
 
             _true_apply_full_ac = _ac_mod.apply_full_layer_checkpointing_to_layers
             _sac_apply = _make_sac_attn_full_ac(_ac_mod)
             _ac_mod.apply_full_layer_checkpointing_to_layers = _sac_apply
             _par_mod.apply_full_layer_checkpointing_to_layers = _sac_apply
+
+            _true_moe_apply_ac = _moe_par_mod.apply_ac
+            _moe_par_mod.apply_ac = _make_sac_attn_moe_ac(_ac_mod, _true_moe_apply_ac)
         if _partial_ac:
             import nemo_automodel.components.distributed.activation_checkpointing as _ac_mod
             import nemo_automodel.components.distributed.parallelizer as _par_mod
@@ -560,11 +565,50 @@ class BaseModel(nn.Module):
 
             _orig_apply_full_ac = _ac_mod.apply_full_layer_checkpointing_to_layers
 
+            def _wrap_mlp_ac(layer) -> bool:
+                from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+                    CheckpointImpl,
+                    checkpoint_wrapper,
+                )
+                mlp = getattr(layer, "mlp", None)
+                if mlp is None:
+                    return False
+                layer.mlp = checkpoint_wrapper(
+                    mlp, checkpoint_impl=CheckpointImpl.NO_REENTRANT, preserve_rng_state=False
+                )
+                return True
+
             def _partial_full_ac(model, layers, *a, **kw):
-                keep = _ac_kept(len(layers))
-                kept = [ly for i, ly in enumerate(layers) if i in keep]
-                _log_partial_ac("dense", len(kept), len(layers))
-                return _orig_apply_full_ac(model, kept, *a, **kw)
+                # Partition ViT vision encoder blocks from LLM decoder blocks (freeze_vision_tower
+                # runs AFTER apply_ac!). ViT blocks ALWAYS stay full-AC'd (skipping them leaks
+                # 28-48 GiB of visual activations on 100K+ multi-turn rollouts), while
+                # MOLT_AC_NUM_LAYERS=K and MOLT_AC_MLP_ONLY count ONLY LLM decoder layers.
+                vision_layers = [ly for ly in layers if "Vision" in type(ly).__name__]
+                llm_layers = [ly for ly in layers if "Vision" not in type(ly).__name__]
+                target = llm_layers if llm_layers else list(layers)
+                if _ac_mlp_only and _ac_num_layers == "" and _partial_ac_stride <= 1:
+                    n_mlp = sum(1 for ly in target if _wrap_mlp_ac(ly))
+                    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                        print(
+                            f"[PartialAC] dense: MLP-only AC on {n_mlp}/{len(target)} decoder layers "
+                            f"(+ {len(vision_layers)} ViT full AC)",
+                            flush=True,
+                        )
+                    return _orig_apply_full_ac(model, vision_layers, *a, **kw) if vision_layers else None
+                keep = _ac_kept(len(target))
+                kept = [ly for i, ly in enumerate(target) if i in keep]
+                if _ac_mlp_only:
+                    n_mlp = sum(1 for i, ly in enumerate(target) if i not in keep and _wrap_mlp_ac(ly))
+                    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                        print(
+                            f"[PartialAC] dense: hybrid {len(kept)} full/SAC + {n_mlp} MLP-only / "
+                            f"{len(target)} decoder layers (+ {len(vision_layers)} ViT full AC)",
+                            flush=True,
+                        )
+                else:
+                    _log_partial_ac("dense", len(kept), len(target))
+                all_ac = vision_layers + kept
+                return _orig_apply_full_ac(model, all_ac, *a, **kw) if all_ac else None
 
             _ac_mod.apply_full_layer_checkpointing_to_layers = _partial_full_ac
             _par_mod.apply_full_layer_checkpointing_to_layers = _partial_full_ac
@@ -572,6 +616,8 @@ class BaseModel(nn.Module):
             _orig_moe_apply_ac = _moe_par_mod.apply_ac
 
             def _partial_moe_apply_ac(model, *a, **kw):
+                if _ac_num_layers == "" and _partial_ac_stride <= 1:
+                    return _orig_moe_apply_ac(model, *a, **kw)
                 blocks = [blk for _, _, blk in iter_transformer_and_mtp_blocks(model)]
                 keep = _ac_kept(len(blocks))
                 for i, blk in enumerate(blocks):
@@ -589,7 +635,7 @@ class BaseModel(nn.Module):
                 attn_implementation=attn_for_from_pretrained,
                 distributed_setup=dist_setup,
                 use_liger_kernel=False,
-                has_packed_sequence=packing_samples and not (self.is_vlm and self.cp_size > 1),
+                has_packed_sequence=packing_samples and not (self.is_vlm and (self.cp_size > 1 or os.environ.get("MOLT_VLM_CP1_PACK", "0") == "1")),
                 force_hf=False,
                 freeze_config={"freeze_vision_tower": True} if freeze_visual_encoder else None,
                 peft_config=self.peft_config,
@@ -606,8 +652,9 @@ class BaseModel(nn.Module):
                 _ac_mod.apply_full_layer_checkpointing_to_layers = _restore_full_ac
                 import nemo_automodel.components.distributed.parallelizer as _par_mod
                 _par_mod.apply_full_layer_checkpointing_to_layers = _restore_full_ac
-            if _moe_par_mod is not None:
-                _moe_par_mod.apply_ac = _orig_moe_apply_ac
+            _restore_moe_ac = _true_moe_apply_ac or _orig_moe_apply_ac
+            if _moe_par_mod is not None and _restore_moe_ac is not None:
+                _moe_par_mod.apply_ac = _restore_moe_ac
         # An unmatched --*.lora_target_modules leaves every parameter frozen (AutoModel freezes
         # the base before patching); fail instead of training nothing.
         if self.peft_config is not None and not any(p.requires_grad for p in self.model.parameters()):
@@ -622,6 +669,19 @@ class BaseModel(nn.Module):
         configure_nemo_moe_aux_loss(self.model, moe_aux_loss_coef)
         if os.environ.get("MOLT_MOE_FUSED_NORMS"):
             _install_fused_moe_norms(self.model, os.environ["MOLT_MOE_FUSED_NORMS"])
+        if (
+            os.environ.get("MOLT_VLM_CP1_PACK", "0") == "1"
+            and self.cp_size == 1
+            and self.packing_samples
+            and self.is_vlm
+        ):
+            from molt.models.b200_attn import install_cp1_vlm_pack_attn
+
+            n_wrapped = install_cp1_vlm_pack_attn(self.model)
+            if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                print(f"[VLM-CP1-Pack] wrapped {n_wrapped} full-attention modules with per-doc cuDNN SDPA", flush=True)
+        if os.environ.get("MOLT_TORCH_COMPILE_LAYERS", "0") == "1":
+            _compile_decoder_layers(self.model)
         if os.environ.get("MOLT_FP32_RESIDUAL", "0") == "1":
             _install_fp32_residual(self.model)
         if routing_replay:
@@ -715,6 +775,9 @@ class BaseModel(nn.Module):
             return full[:, :seqlen]
         if self.packing_samples:
             # cp1 packing: scatter the packed [1, total] rows back to padded [B, seqlen].
+            packed_len = getattr(self, "_vlm_packed_len", None)
+            if packed_len is not None and t.size(1) > packed_len:
+                t = t[:, :packed_len]
             return unpack_to_padded(t, indices, batch, seqlen)
         return t
 
@@ -758,9 +821,10 @@ class BaseModel(nn.Module):
             if self.packing_samples and indices is not None:
                 per_token = per_token.index_select(0, indices)  # drop pad tokens for the packed order
                 if pad_to_tokens is not None:
-                    # Match the EP-equalized pack. Expert 0, not the -1 sentinel: Gate
-                    # gathers routing weights before padding_mask drops these rows.
-                    per_token = F.pad(per_token, (0, 0, 0, 0, 0, pad_to_tokens - per_token.shape[0]))
+                    # VLM CP=1 pack uses -1 sentinel (matching CP>1) so RouterReplay keeps live balanced
+                    # routing on pad tokens instead of flooding Expert 0 with 8x copies (which causes NaN).
+                    pad_val = -1 if getattr(self, "_vlm_packed_len", None) is not None else 0
+                    per_token = F.pad(per_token, (0, 0, 0, 0, 0, pad_to_tokens - per_token.shape[0]), value=pad_val)
         if per_token.shape[1] <= max(global_ids):
             raise ValueError(
                 f"rollout routing has {per_token.shape[1]} layers but a MoE gate maps to global "
@@ -798,7 +862,71 @@ class BaseModel(nn.Module):
         cp_batch = None  # built in the packed or padded branch below; None => no CP sharding
         self._cp_sharder = None  # set below under CP; read by _restore_full_sequence / _build_routing_targets
         self._vlm_packed_len = None
-        if self.packing_samples and self.cp_size == 1:
+        cp1_vlm_pack_docs = None
+        if (
+            self.packing_samples
+            and self.cp_size == 1
+            and getattr(self, "is_vlm", False)
+            and os.environ.get("MOLT_VLM_CP1_PACK", "0") == "1"
+            and attention_mask is not None
+        ):
+            from molt.models.vlm_packing import _pad_mrope_positions, pack_vlm_batch_for_cp
+
+            align_env = os.environ.get("MOLT_SEQ_ALIGN", "1")
+            align_mult = 1 if align_env == "0" else (16 if align_env == "1" else int(align_env))
+            pad_id = getattr(getattr(self.model, "config", None), "pad_token_id", None) or 0
+            doc_lens = [int(x) for x in attention_mask.bool().sum(dim=-1).tolist() if int(x) > 0]
+            (
+                packed_ids,
+                rolled_sequences,
+                packed_pos_ids,
+                packed_seq_ids,
+                indices,
+                packed_len,
+            ) = pack_vlm_batch_for_cp(
+                self.model,
+                sequences,
+                attention_mask,
+                mm_inputs,
+                image_token_id=self._image_token_id,
+                video_token_id=self._video_token_id,
+                pad_token_id=pad_id,
+                align_multiple=align_mult,
+            )
+            if self._ep_pad_group is not None and os.environ.get("MOLT_EP_CP_PAD_SYNC", "1") == "1":
+                cur_len = torch.tensor(int(packed_ids.size(1)), device=packed_ids.device, dtype=torch.long)
+                dist.all_reduce(cur_len, op=dist.ReduceOp.MAX, group=self._ep_pad_group)
+                extra_pad = int(cur_len.item()) - int(packed_ids.size(1))
+                if extra_pad > 0:
+                    packed_ids = F.pad(packed_ids, (0, extra_pad), value=pad_id)
+                    rolled_sequences = F.pad(rolled_sequences, (0, extra_pad), value=pad_id)
+                    packed_seq_ids = F.pad(packed_seq_ids, (0, extra_pad), value=0)
+                    packed_pos_ids = _pad_mrope_positions(packed_pos_ids, extra_pad)
+            pad_to_tokens = int(packed_ids.size(1))
+            self._vlm_packed_len = packed_len
+            sequences = packed_ids
+            position_ids = packed_pos_ids
+            forward_attention_mask = None
+            attn_kwargs = {"_packed_seq_ids": packed_seq_ids}
+            if len(doc_lens) > 1:
+                import itertools
+                cu = [0] + list(itertools.accumulate(doc_lens))
+                attn_kwargs["packed_token_indices"] = torch.arange(
+                    packed_len, device=packed_ids.device, dtype=torch.long
+                )
+                attn_kwargs["cu_seqlens"] = torch.tensor(
+                    cu, device=packed_ids.device, dtype=torch.long
+                )
+            clean_mm = {k: v for k, v in mm_inputs.items() if k not in ("mm_token_type_ids", "token_type_ids")}
+            if clean_mm and self._image_token_id is not None:
+                tt = (packed_ids == self._image_token_id).to(torch.int32)
+                if self._video_token_id is not None:
+                    tt[packed_ids == self._video_token_id] = 2
+                key = "mm_token_type_ids" if "image_grid_thw" in clean_mm else "token_type_ids"
+                clean_mm[key] = tt
+            mm_inputs = clean_mm
+            cp1_vlm_pack_docs = doc_lens
+        elif self.packing_samples and self.cp_size == 1:
             # cp1 real-token packing. CP is incompatible with packed sequences: cp>1
             # falls through to the padded branch, where the model-owned sharder
             # flattens the padded [B,S] batch to THD itself (from seq_lens).
@@ -887,7 +1015,11 @@ class BaseModel(nn.Module):
                         # -1 = "no captured routing", so RouterReplay keeps the live choice
                         routed_experts = F.pad(routed_experts, (0, pad), value=-1)
 
-            if self.cp_size > 1 and attention_mask is not None and not is_thd_pack:
+            if (
+                attention_mask is not None
+                and not is_thd_pack
+                and (self.cp_size > 1 or (self._ep_pad_group is not None and os.environ.get("MOLT_EP_CP_PAD_SYNC", "1") == "1"))
+            ):
                 cur_seqlen = int(sequences.size(1))
                 if self._ep_pad_group is not None and os.environ.get("MOLT_EP_CP_PAD_SYNC", "1") == "1":
                     ep_max_len = torch.tensor(cur_seqlen, device=sequences.device, dtype=torch.long)
@@ -1054,7 +1186,7 @@ class BaseModel(nn.Module):
             # code keeps it alive until loss.backward() completes.
             cp_context_stack.enter_context(forward_ctx)
             forward_ctx = nullcontext()
-        sdpa_ctx = _cp_sdpa_backend_ctx() if cp_forward else None
+        sdpa_ctx = _cp_sdpa_backend_ctx()
         if sdpa_ctx is not None:
             # Nested inside the CP context, which pins SDPA to [FLASH, EFFICIENT]; the
             # backend flags are process-global, so they must stay set through the
@@ -1063,6 +1195,14 @@ class BaseModel(nn.Module):
                 cp_context_stack.enter_context(sdpa_ctx)
             else:
                 forward_ctx = _nested_ctx(forward_ctx, sdpa_ctx)
+        if cp1_vlm_pack_docs is not None:
+            from molt.models.b200_attn import cp1_vlm_pack_context
+
+            pack_ctx = cp1_vlm_pack_context(cp1_vlm_pack_docs)
+            if cp_context_stack is not None:
+                cp_context_stack.enter_context(pack_ctx)
+            else:
+                forward_ctx = _nested_ctx(forward_ctx, pack_ctx)
 
         # R3: replay the rollout's per-token expert selection so the training router
         # picks the same experts (kills routing drift). Ids sharded to this rank's order.
@@ -1178,50 +1318,6 @@ def _fla_rms_norm_gated_forward(self, hidden_states: torch.Tensor, gate: torch.T
     return rms_norm_gated(hidden_states, gate, self.weight, None, activation="swish", eps=self.variance_epsilon)
 
 
-def _make_sac_attn_full_ac(ac_mod):
-    """AutoModel's ``apply_full_layer_checkpointing_to_layers`` with a selective policy saving attention outputs."""
-    import functools
-
-    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl, checkpoint_wrapper
-    from torch.utils.checkpoint import SAC_IGNORED_OPS, CheckpointPolicy, create_selective_checkpoint_contexts
-
-    from molt.models.fa3 import attention_save_ops
-
-    # SAC matches ops between forward and recompute by per-op call count; profiler
-    # range markers are emitted a different number of times in the two passes.
-    SAC_IGNORED_OPS.update({
-        torch.ops.profiler._record_function_enter_new.default,
-        torch.ops.profiler._record_function_exit._RecordFunction,
-    })
-
-    def policy(ctx, func, *args, **kwargs):
-        return CheckpointPolicy.MUST_SAVE if func in save_ops else CheckpointPolicy.PREFER_RECOMPUTE
-
-    def contexts():
-        f1, r1 = ac_mod.sdpa_backend_snapshot_context_fn()
-        f2, r2 = create_selective_checkpoint_contexts(policy)
-        return _nested_ctx(f1, f2), _nested_ctx(r1, r2)
-
-    save_ops: set = set()
-
-    def apply(model, layers):
-        save_ops.update(attention_save_ops())
-        context_fn = functools.partial(ac_mod.transformer_engine_attention_backend_snapshot_context_fn, contexts)
-        for index, layer in enumerate(layers):
-            if isinstance(layer, ac_mod.CheckpointWrapper):
-                continue
-            wrapped = checkpoint_wrapper(
-                layer, checkpoint_impl=CheckpointImpl.NO_REENTRANT, context_fn=context_fn, preserve_rng_state=True
-            )
-            if not ac_mod._replace_child_module(model, layer, wrapped):
-                raise RuntimeError(f"Could not replace layer {index} with an activation checkpoint wrapper.")
-            layers[index] = wrapped
-        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-            print(f"[SAC] {len(layers)} layers save attention outputs: {sorted(str(o) for o in save_ops)}", flush=True)
-
-    return apply
-
-
 def _cp_sdpa_backend_ctx():
     """``MOLT_CP_SDPA_BACKEND``: SDPA kernel priority for the round-robin CP (torch ring) forward.
 
@@ -1318,3 +1414,158 @@ def _install_fp32_residual(model: nn.Module) -> None:
             f"[Precision] Enabled native fp32 residual stream across {len(layers)} Qwen3.5 layers (sublayer compute={compute_dtype})",
             flush=True,
         )
+
+
+def _sac_attention_save_ops() -> set:
+    """Return all SDPA / FA2 / FA3 / cuDNN attention ops saved by ``MOLT_SAC_SAVE_ATTN=1``.
+
+    Also registers PyTorch profiler range ops in ``SAC_IGNORED_OPS`` so asymmetric
+    profiler markers between forward and recompute never break selective AC.
+    """
+    from torch.utils.checkpoint import SAC_IGNORED_OPS
+
+    from molt.models.b200_attn import attention_save_ops as b200_ops
+    from molt.models.fa3 import attention_save_ops as fa3_ops
+
+    SAC_IGNORED_OPS.update({
+        torch.ops.profiler._record_function_enter_new.default,
+        torch.ops.profiler._record_function_exit._RecordFunction,
+    })
+    return fa3_ops() | b200_ops()
+
+
+def _make_sac_attn_full_ac(ac_mod):
+    """Full-attention SDPA/FA3-only Selective AC (MOLT_SAC_SAVE_ATTN=1), 100% FSDP2-safe.
+
+    Applies Selective AC ONLY to full-attention decoder layers (skipping GDN layers whose
+    ``_fp32_params`` have inner FSDP hooks and keeping ViT blocks full-AC'd to prevent
+    28-48 GiB visual activation leaks):
+      - Full-attention layers save ONLY the SDPA/FA2/FA3/cuDNN kernel outputs (~0.8-1.0 GiB/layer)
+        and recompute projections/norms/RoPE/MLP -> 0% quadratic O(S^2) attention recompute.
+      - GDN layers and ViT vision blocks use AutoModel's standard full-layer AC.
+    """
+    import functools
+
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl, checkpoint_wrapper
+    from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
+
+    orig_apply = ac_mod.apply_full_layer_checkpointing_to_layers
+    save_ops: set = set()
+
+    def policy(ctx, func, *args, **kwargs):
+        return CheckpointPolicy.MUST_SAVE if func in save_ops else CheckpointPolicy.PREFER_RECOMPUTE
+
+    def contexts():
+        f1, r1 = ac_mod.sdpa_backend_snapshot_context_fn()
+        f2, r2 = create_selective_checkpoint_contexts(policy)
+        return _nested_ctx(f1, f2), _nested_ctx(r1, r2)
+
+    def apply(model, layers):
+        save_ops.update(_sac_attention_save_ops())
+        attn_ctx_fn = functools.partial(ac_mod.transformer_engine_attention_backend_snapshot_context_fn, contexts)
+        sac_limit_raw = os.environ.get("MOLT_SAC_NUM_LAYERS", "").strip()
+        sac_limit = int(sac_limit_raw) if sac_limit_raw else None
+        full_ac_layers = []
+        n_attn_saved = 0
+        n_vit_full = 0
+        for index, layer in enumerate(layers):
+            if "Vision" in type(layer).__name__:
+                # Always keep ViT blocks full-AC'd (never drop them — 28-48 GiB visual activation savings!)
+                full_ac_layers.append(layer)
+                n_vit_full += 1
+                continue
+            if getattr(layer, "self_attn", None) is not None and (sac_limit is None or n_attn_saved < sac_limit):
+                if not isinstance(layer, ac_mod.CheckpointWrapper):
+                    wrapped = checkpoint_wrapper(
+                        layer,
+                        checkpoint_impl=CheckpointImpl.NO_REENTRANT,
+                        context_fn=attn_ctx_fn,
+                        preserve_rng_state=False,
+                    )
+                    if not ac_mod._replace_child_module(model, layer, wrapped):
+                        raise RuntimeError("Could not replace full-attn layer with SDPA-only SAC wrapper.")
+                    layers[index] = wrapped
+                n_attn_saved += 1
+            else:
+                full_ac_layers.append(layer)
+        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+            print(
+                f"[SAC] {n_attn_saved} full-attn layers SDPA-only SAC (~1GiB/L) + "
+                f"{len(full_ac_layers) - n_vit_full} LLM + {n_vit_full} ViT layers full AC",
+                flush=True,
+            )
+        if full_ac_layers:
+            return orig_apply(model, full_ac_layers)
+        return None
+
+    return apply
+
+
+def _make_sac_attn_moe_ac(ac_mod, orig_moe_apply_ac):
+    """MoE full-attention SDPA/FA3-only Selective AC (MOLT_SAC_SAVE_ATTN=1).
+
+    Wraps only full-attention MoE decoder blocks (``layer.self_attn is not None``) with SDPA-only
+    SAC (saving only SDPA/FA2/FA3/cuDNN kernel outputs ~1 GiB/layer, recomputing Q/K/V/O + MoE FFN),
+    then marks them ``_nemo_disable_activation_checkpointing = True`` so AutoModel's ``apply_ac``
+    full-ACs all remaining GDN+MoE decoder layers and ViT blocks.
+    """
+    import functools
+
+    from nemo_automodel.shared.model_utils import iter_transformer_and_mtp_blocks
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl, checkpoint_wrapper
+    from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
+
+    save_ops: set = set()
+
+    def policy(ctx, func, *args, **kwargs):
+        return CheckpointPolicy.MUST_SAVE if func in save_ops else CheckpointPolicy.PREFER_RECOMPUTE
+
+    def contexts():
+        f1, r1 = ac_mod.sdpa_backend_snapshot_context_fn()
+        f2, r2 = create_selective_checkpoint_contexts(policy)
+        return _nested_ctx(f1, f2), _nested_ctx(r1, r2)
+
+    def apply(model, *a, **kw):
+        save_ops.update(_sac_attention_save_ops())
+        attn_ctx_fn = functools.partial(ac_mod.transformer_engine_attention_backend_snapshot_context_fn, contexts)
+        sac_limit_raw = os.environ.get("MOLT_SAC_NUM_LAYERS", "").strip()
+        sac_limit = int(sac_limit_raw) if sac_limit_raw else None
+        n_sac = 0
+        n_full = 0
+        for parent, name, blk in iter_transformer_and_mtp_blocks(model):
+            if getattr(blk, "_nemo_disable_activation_checkpointing", False):
+                continue
+            if getattr(blk, "self_attn", None) is not None and (sac_limit is None or n_sac < sac_limit):
+                if not isinstance(blk, ac_mod.CheckpointWrapper):
+                    wrapped = checkpoint_wrapper(
+                        blk,
+                        checkpoint_impl=CheckpointImpl.NO_REENTRANT,
+                        context_fn=attn_ctx_fn,
+                        preserve_rng_state=False,
+                    )
+                    parent._modules[name] = wrapped
+                    wrapped._nemo_disable_activation_checkpointing = True
+                n_sac += 1
+            else:
+                n_full += 1
+        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+            print(
+                f"[SAC-MoE] {n_sac} full-attn MoE layers SDPA-only SAC (~1GiB/L) + "
+                f"{n_full} GDN+MoE layers full AC",
+                flush=True,
+            )
+        return orig_moe_apply_ac(model, *a, **kw)
+
+    return apply
+
+
+def _compile_decoder_layers(model: nn.Module) -> None:
+    """``MOLT_TORCH_COMPILE_LAYERS=1``: compile decoder layers (or MLPs) with torch.compile."""
+    from nemo_automodel.shared.model_utils import iter_transformer_and_mtp_blocks
+
+    n = 0
+    for _, _, blk in iter_transformer_and_mtp_blocks(model):
+        blk.compile()
+        n += 1
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        print(f"[Compile] torch.compile applied to {n} decoder blocks", flush=True)
