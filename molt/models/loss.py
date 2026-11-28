@@ -16,6 +16,7 @@
 # Adapted from OpenRLHF (https://github.com/OpenRLHF/OpenRLHF),
 # Copyright (c) OpenRLHF contributors, licensed under the Apache License, Version 2.0.
 
+import math
 from typing import Callable, Dict, Optional, Tuple
 
 import torch
@@ -23,6 +24,35 @@ import torch.nn as nn
 
 from .score_centering import score_centering_correction
 from .utils import masked_mean
+
+
+def validate_is_correction_config(
+    is_correction_level: str,
+    is_correction_mode: str,
+    is_correction_gating: str,
+    is_correction_threshold: Optional[list],
+) -> None:
+    """Validate importance-sampling correction knobs (shared by PolicyLoss init & hot-reload)."""
+    if is_correction_level not in {"off", "token", "seq", "geo"}:
+        raise ValueError(f"is_correction_level must be off/token/seq/geo, got {is_correction_level}")
+    if is_correction_mode not in {"mask", "clip", "trunc"}:
+        raise ValueError(f"is_correction_mode must be mask/clip/trunc, got {is_correction_mode}")
+    if is_correction_gating not in {"ratio", "binary_kl", "tv"}:
+        raise ValueError(f"is_correction_gating must be ratio/binary_kl/tv, got {is_correction_gating}")
+    # Only the per-token ratio is a weight that can be clamped (clip/trunc); per-sequence gates
+    # (seq/geo) and divergence gates (binary_kl/tv) are rejection filters, so only mask applies.
+    if is_correction_mode != "mask" and is_correction_level not in {"off", "token"}:
+        raise ValueError(f"is_correction_level={is_correction_level} only supports is_correction_mode=mask")
+    if is_correction_gating != "ratio":
+        if is_correction_mode != "mask" or is_correction_level == "geo":
+            raise ValueError(
+                f"is_correction_gating={is_correction_gating} only supports mode mask, level token/seq"
+            )
+        # A divergence is bounded from above only; the default ratio band [0.5, 5] would reject everything.
+        if (is_correction_threshold or [0])[0] > 0:
+            raise ValueError(
+                f"is_correction_gating={is_correction_gating} takes an upper bound only (a single delta)"
+            )
 
 
 def masked_sum(values: torch.Tensor, mask: torch.Tensor, dim: int | tuple[int, ...] | None = None) -> torch.Tensor:
@@ -337,26 +367,53 @@ class PolicyLoss(nn.Module):
                 "under which the centering term is zero: use score centering instead of that gate, not on top of it."
             )
 
-        if self.is_correction_level not in {"off", "token", "seq", "geo"}:
-            raise ValueError(f"is_correction_level must be off/token/seq/geo, got {self.is_correction_level}")
-        if self.is_correction_mode not in {"mask", "clip", "trunc"}:
-            raise ValueError(f"is_correction_mode must be mask/clip/trunc, got {self.is_correction_mode}")
-        if self.is_correction_gating not in {"ratio", "binary_kl", "tv"}:
-            raise ValueError(f"is_correction_gating must be ratio/binary_kl/tv, got {self.is_correction_gating}")
-        # Only the per-token ratio is a weight that can be clamped (clip/trunc); per-sequence gates
-        # (seq/geo) and divergence gates (binary_kl/tv) are rejection filters, so only mask applies.
-        if self.is_correction_mode != "mask" and self.is_correction_level not in {"off", "token"}:
-            raise ValueError(f"is_correction_level={self.is_correction_level} only supports is_correction_mode=mask")
-        if self.is_correction_gating != "ratio":
-            if self.is_correction_mode != "mask" or self.is_correction_level == "geo":
+        validate_is_correction_config(
+            self.is_correction_level,
+            self.is_correction_mode,
+            self.is_correction_gating,
+            self.is_correction_threshold,
+        )
+
+    def update_is_correction(
+        self,
+        *,
+        is_correction_mode: Optional[str] = None,
+        is_correction_threshold: Optional[list] = None,
+    ) -> Tuple[str, Optional[list]]:
+        """Atomically validate and update IS correction mode/threshold at a step boundary."""
+        if self.is_correction_level == "off":
+            raise ValueError("Cannot update IS correction when is_correction_level='off'")
+        new_mode = self.is_correction_mode if is_correction_mode is None else is_correction_mode
+        if is_correction_threshold is None:
+            new_threshold = self.is_correction_threshold
+        else:
+            if isinstance(is_correction_threshold, (int, float)) and not isinstance(is_correction_threshold, bool):
+                new_threshold = [float("-inf"), float(is_correction_threshold)]
+            elif isinstance(is_correction_threshold, (list, tuple)) and len(is_correction_threshold) == 1:
+                new_threshold = [float("-inf"), float(is_correction_threshold[0])]
+            elif isinstance(is_correction_threshold, (list, tuple)) and len(is_correction_threshold) == 2:
+                new_threshold = [float(is_correction_threshold[0]), float(is_correction_threshold[1])]
+            else:
                 raise ValueError(
-                    f"is_correction_gating={self.is_correction_gating} only supports mode mask, level token/seq"
+                    f"is_correction_threshold must be a number or 1/2-element sequence, got {is_correction_threshold!r}"
                 )
-            # A divergence is bounded from above only; the default ratio band [0.5, 5] would reject everything.
-            if (self.is_correction_threshold or [0])[0] > 0:
-                raise ValueError(
-                    f"is_correction_gating={self.is_correction_gating} takes an upper bound only (a single delta)"
-                )
+            low, high = new_threshold
+            if math.isnan(low) or math.isnan(high) or low > high or low == float("inf") or high == float("-inf"):
+                raise ValueError(f"Invalid is_correction_threshold bounds: {new_threshold!r}")
+            if self.is_correction_gating == "ratio" and high <= 0:
+                raise ValueError(f"Upper is_correction_threshold must be > 0 for ratio gating, got {high!r}")
+            if self.is_correction_gating != "ratio" and high < 0:
+                raise ValueError(f"Upper is_correction_threshold must be >= 0, got {high!r}")
+
+        validate_is_correction_config(
+            self.is_correction_level,
+            new_mode,
+            self.is_correction_gating,
+            new_threshold,
+        )
+        self.is_correction_mode = new_mode
+        self.is_correction_threshold = new_threshold
+        return self.is_correction_mode, self.is_correction_threshold
 
     def forward(
         self,

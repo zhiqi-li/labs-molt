@@ -25,7 +25,7 @@ from typing import Dict, Tuple
 
 import ray
 import torch
-from ray.util.queue import Queue
+from ray.util.queue import Full, Queue
 from tqdm import tqdm
 
 from molt.agents.base import _first_scalar
@@ -34,6 +34,7 @@ from molt.datasets.utils import blending_datasets
 from molt.trainer.algorithm.experience import balance_experiences
 from molt.trainer.algorithm.kl_controller import AdaptiveKLController, FixedKLController
 from molt.trainer.fsdp import FsdpStrategy
+from molt.trainer.hot_reload import HotReloadContext, HotReloadController
 from molt.trainer.rollout.experience_maker import RemoteExperienceMaker, rollout_and_group_ids
 from molt.trainer.rollout.samples_generator import SamplesGenerator, WarmRolloutWriter, load_warm_rollout
 from molt.trainer.vllm.vllm_engine import batch_vllm_engine_call
@@ -279,6 +280,9 @@ def compute_eval_metrics(eval_dataloader, samples_list, n_samples_per_prompt):
 class BaseRLTrainer:
     """Training-side base class for policy RL (trains the critic too when one is given)."""
 
+    _last_saved_step = None
+    _last_saved_hf_step = None
+
     def __init__(
         self,
         strategy: FsdpStrategy,
@@ -328,6 +332,8 @@ class BaseRLTrainer:
         self.best_eval_metric_value = float("-inf")
         self.best_eval_metric_key = getattr(self.args.ckpt, "best_metric_key", "") or ""
         self._latest_eval_metric_value = None
+        self._last_saved_step = None
+        self._last_saved_hf_step = None
 
     def restore_best_metric_tracker(self, checkpoint_states) -> None:
         if not checkpoint_states:
@@ -553,7 +559,54 @@ class BaseRLTrainer:
             ray.get(refs)
             logger.info(f"Saved best checkpoint: {tag} ({metric_key}={current_value:.4f})")
 
-    def save_logs_and_checkpoints(self, global_step: int, logs_dict=None, client_states=None) -> None:
+    def _save_checkpoint_at_step(
+        self,
+        global_step: int,
+        client_states=None,
+        *,
+        force_hf_export: bool = False,
+    ) -> bool:
+        """Persist a rolling checkpoint at ``global_step`` (deduplicated per step)."""
+        if self._last_saved_step == global_step and not (force_hf_export and self._last_saved_hf_step != global_step):
+            return False
+        client_states = dict(client_states or {})
+        tag = f"global_step{global_step}"
+        # Persist best-metric tracker on every rolling save so chain
+        # successors can `restore_best_metric_tracker` from the latest
+        # rolling DCP — not just from the `best_*` ckpt (which gets
+        # rotated out by max_num cleanup).
+        client_states["best_eval_metric_key"] = self.best_eval_metric_key
+        client_states["best_eval_metric_value"] = self.best_eval_metric_value
+        metric_value = self._latest_eval_metric_value
+        metric_key = client_states.get("checkpoint_metric_key") or self.best_eval_metric_key or None
+        actor_kwargs = {
+            "tag": tag,
+            "client_states": client_states,
+            "metric_value": metric_value,
+            "metric_key": metric_key,
+        }
+        if force_hf_export:
+            actor_kwargs["force_hf_export"] = True
+        refs = self.actor_model_group.async_run_method(method_name="save_checkpoint", **actor_kwargs)
+        if self.critic_model_group is not None:
+            refs += self.critic_model_group.async_run_method(
+                method_name="save_checkpoint", tag=tag, metric_value=metric_value, metric_key=metric_key
+            )
+        ray.get(refs)
+        self._last_saved_step = global_step
+        if force_hf_export or getattr(self.args.ckpt, "save_hf", False):
+            self._last_saved_hf_step = global_step
+        return True
+
+    def save_logs_and_checkpoints(
+        self,
+        global_step: int,
+        logs_dict=None,
+        client_states=None,
+        *,
+        force_save: bool = False,
+        force_hf_export: bool = False,
+    ) -> None:
         logs_dict = logs_dict or {}
         if global_step % self.args.logger.logging_steps == 0:
             if self.wandb_logger:
@@ -562,29 +615,13 @@ class BaseRLTrainer:
                 self.tensorboard_logger.log_train(global_step, logs_dict)
 
         # save ckpt
-        client_states = client_states or {}
-        if global_step % self.args.ckpt.save_steps == 0:
-            tag = f"global_step{global_step}"
-            # Persist best-metric tracker on every rolling save so chain
-            # successors can `restore_best_metric_tracker` from the latest
-            # rolling DCP — not just from the `best_*` ckpt (which gets
-            # rotated out by max_num cleanup).
-            client_states["best_eval_metric_key"] = self.best_eval_metric_key
-            client_states["best_eval_metric_value"] = self.best_eval_metric_value
-            metric_value = self._latest_eval_metric_value
-            metric_key = client_states.get("checkpoint_metric_key") or self.best_eval_metric_key or None
-            refs = self.actor_model_group.async_run_method(
-                method_name="save_checkpoint",
-                tag=tag,
-                client_states=client_states,
-                metric_value=metric_value,
-                metric_key=metric_key,
-            )
-            if self.critic_model_group is not None:
-                refs += self.critic_model_group.async_run_method(
-                    method_name="save_checkpoint", tag=tag, metric_value=metric_value, metric_key=metric_key
+        if force_save or (self.args.ckpt.save_steps > 0 and global_step % self.args.ckpt.save_steps == 0):
+            saved = self._save_checkpoint_at_step(global_step, client_states, force_hf_export=force_hf_export)
+            if saved and force_save:
+                logger.info(
+                    f"[HotReload][ckpt] Saved checkpoint global_step{global_step} "
+                    f"(force_hf_export={force_hf_export})."
                 )
-            ray.get(refs)
 
     def load_checkpoint_states_or_default(self) -> Dict:
         ckpt_path = os.path.join(self.args.ckpt.path, "_actor")
@@ -621,8 +658,40 @@ class VLLMLock:
         self._lock.release()
 
 
+@ray.remote(num_cpus=0)
+class GeneratorControl:
+    """Async control mailbox from TrainingActor to GenerateSamplesActor.
+
+    GenerateSamplesActor is a synchronous actor blocked in ``fit()``, so calling
+    remote methods on it directly would queue behind ``fit()`` and deadlock.
+    This zero-CPU async actor publishes live rollout-capacity updates and
+    graceful stop requests without blocking either side.
+    """
+
+    def __init__(self, vllm_generate_batch_size: int | None = None):
+        self._vllm_generate_batch_size = vllm_generate_batch_size
+        self._stop_requested = False
+
+    async def set_vllm_generate_batch_size(self, value: int) -> None:
+        self._vllm_generate_batch_size = int(value)
+
+    async def get_vllm_generate_batch_size(self) -> int | None:
+        return self._vllm_generate_batch_size
+
+    async def request_stop(self) -> None:
+        self._stop_requested = True
+
+    async def is_stop_requested(self) -> bool:
+        return self._stop_requested
+
+    async def snapshot(self) -> Tuple[int | None, bool]:
+        return self._vllm_generate_batch_size, self._stop_requested
+
+
 @ray.remote
 class GenerateSamplesActor:
+    generator_control = None
+
     def __init__(
         self,
         pretrain,
@@ -632,6 +701,7 @@ class GenerateSamplesActor:
         rollout_queue,
         rollout_slots,
         router_url=None,
+        generator_control=None,
         **generate_kwargs,
     ):
         # No vllm_engines here: generation runs through the vllm-router via the runner
@@ -675,6 +745,7 @@ class GenerateSamplesActor:
         self._partial_rollout = getattr(strategy.args.train, "partial_rollout_enable", False)
         self.rollout_queue = rollout_queue
         self.rollout_slots = rollout_slots
+        self.generator_control = generator_control
         self._last_eval_step = -1
         # Eval fires once global_step crosses this threshold, then it advances by
         # eval_steps. Using `>=` (catch-up) instead of `% eval_steps == 0` is
@@ -725,6 +796,43 @@ class GenerateSamplesActor:
                     section[key] = hashlib.file_digest(stream, "sha256").hexdigest()
         return recipe
 
+    def _is_stop_requested(self) -> bool:
+        return bool(self.generator_control is not None and ray.get(self.generator_control.is_stop_requested.remote()))
+
+    def _put_rollout_or_stop(self, item) -> bool:
+        """Enqueue a rollout item without deadlocking if the trainer requested a graceful stop."""
+        if self.generator_control is None:
+            self.rollout_queue.put(item, block=True)
+            return True
+        while True:
+            try:
+                self.rollout_queue.put(item, block=True, timeout=1.0)
+                return True
+            except Full:
+                if self._is_stop_requested():
+                    return False
+
+    def _sync_generator_control(self) -> bool:
+        """Apply any pending hot-reload capacity update; return True if stop was requested."""
+        if self.generator_control is None:
+            return False
+        target_bs, stop_req = ray.get(self.generator_control.snapshot.remote())
+        if stop_req:
+            return True
+        if target_bs is not None:
+            current_bs = getattr(self.args.rollout, "vllm_generate_batch_size", None) or self.args.rollout.batch_size
+            if target_bs != current_bs:
+                old_bs = self.samples_generator.set_vllm_generate_batch_size(target_bs)
+                if target_bs > self.args.rollout.batch_size and not self._partial_rollout:
+                    self._partial_rollout = True
+                    self.args.train.partial_rollout_enable = True
+                    logger.info(
+                        "[HotReload][rollout] Enabled partial_rollout_enable because "
+                        f"vllm_generate_batch_size ({target_bs}) > rollout.batch_size ({self.args.rollout.batch_size})."
+                    )
+                logger.info(f"[HotReload][rollout] Updated vllm_generate_batch_size: {old_bs} -> {target_bs}")
+        return False
+
     def fit(self, episode: int, total_consumed_prompts: int, bootstrap_resume: dict | None = None) -> None:
         eval_steps = self.args.eval.steps
         # eval_at_start must fire only on a genuinely FRESH run. The
@@ -753,6 +861,7 @@ class GenerateSamplesActor:
         # normal eval_steps multiples a continuous run would hit (no per-resume eval).
         # Fresh runs are already in sync (step-0 baseline + _next_eval_step=eval_steps).
         eval_synced = fresh_start
+        stop_requested = False
         for ep in range(episode, self.args.train.num_episodes):
             # Reshuffle prompts each episode (seed+epoch); without this every
             # episode replays the identical order. The generator rebuilds its
@@ -775,6 +884,10 @@ class GenerateSamplesActor:
                 _slot_wait_t0 = time.time()
                 global_step = self.rollout_slots.get(block=True)
                 vllm_idle_wait = time.time() - _slot_wait_t0
+
+                if global_step == "stop" or self._sync_generator_control():
+                    stop_requested = True
+                    break
 
                 # Resume sync (once): advance the eval threshold to the next eval_steps
                 # multiple after the restored step, so a resubmit doesn't trigger an
@@ -806,15 +919,18 @@ class GenerateSamplesActor:
                     # contract: holding the lock across the whole eval generation
                     # (~1hr at 32K) blocks the refit's acquire and wedges training
                     # (train_step never returns → no global_step advance).
-                    if not self._partial_rollout:
+                    use_partial = self._partial_rollout
+                    if not use_partial:
                         ray.get(self.vllm_lock.acquire.remote())
                     try:
                         eval_metrics = self._run_eval()
                     finally:
-                        if not self._partial_rollout:
+                        if not use_partial:
                             ray.get(self.vllm_lock.release.remote())
                     logger.info(f"Async evaluation completed: {eval_metrics}")
-                    self.rollout_queue.put(("eval", global_step, eval_metrics), block=True)
+                    if not self._put_rollout_or_stop(("eval", global_step, eval_metrics)):
+                        stop_requested = True
+                        break
                     continue
 
                 if bootstrap_input:
@@ -837,7 +953,9 @@ class GenerateSamplesActor:
                     for sample in samples:
                         sample.offload()
                     logger.info(f"[rollout_bootstrap] loaded {len(samples)} samples from {bootstrap_input}")
-                    self.rollout_queue.put((samples, client_states, saved["metrics"], 0.0, vllm_idle_wait), block=True)
+                    if not self._put_rollout_or_stop((samples, client_states, saved["metrics"], 0.0, vllm_idle_wait)):
+                        stop_requested = True
+                        break
                     bootstrap_input = None
                     continue
 
@@ -868,10 +986,11 @@ class GenerateSamplesActor:
                                 f"[warm_resume] loaded complete batch ({len(samples)} samples, "
                                 f"cursor {batch_start_consumed} -> {total_consumed_prompts}) from {warm_hit['dir']}"
                             )
-                            self.rollout_queue.put(
-                                (samples, client_states, warm_hit["metrics"], 0.0, vllm_idle_wait),
-                                block=True,
-                            )
+                            if not self._put_rollout_or_stop(
+                                (samples, client_states, warm_hit["metrics"], 0.0, vllm_idle_wait)
+                            ):
+                                stop_requested = True
+                                break
                             if client_states.get("episode", ep) > ep:
                                 break
                             continue
@@ -923,20 +1042,25 @@ class GenerateSamplesActor:
                         )
                     if warm_writer is not None:
                         self.samples_generator._warm_writer = warm_writer
-                    if not self._partial_rollout:
+                    use_partial = self._partial_rollout
+                    if not use_partial:
                         ray.get(self.vllm_lock.acquire.remote())
                     try:
                         t0 = time.time()
+                        gen_stop_cb = self._is_stop_requested if self.generator_control is not None else None
                         rollout_samples, rollout_metrics, prompts_consumed, is_exhausted = (
-                            self.samples_generator.generate_samples(**self.generate_kwargs)
+                            self.samples_generator.generate_samples(should_stop=gen_stop_cb, **self.generate_kwargs)
                         )
                         generation_time = time.time() - t0
                         total_consumed_prompts += prompts_consumed
                     finally:
                         if warm_writer is not None:
                             self.samples_generator._warm_writer = None
-                        if not self._partial_rollout:
+                        if not use_partial:
                             ray.get(self.vllm_lock.release.remote())
+                    if self._is_stop_requested():
+                        stop_requested = True
+                        break
                     if self.args.train.rollout_dump_dir and rollout_samples:
                         os.makedirs(self.args.train.rollout_dump_dir, exist_ok=True)
                         dump_path = os.path.join(self.args.train.rollout_dump_dir, f"rollout_step{global_step}.pt")
@@ -980,10 +1104,11 @@ class GenerateSamplesActor:
                             os.link(tmp.name, bootstrap_output)
                         logger.info(f"[rollout_bootstrap] saved {len(groups)} groups to {bootstrap_output}")
                         return
-                    self.rollout_queue.put(
-                        (rollout_samples, client_states, rollout_metrics, generation_time, vllm_idle_wait),
-                        block=True,
-                    )
+                    if not self._put_rollout_or_stop(
+                        (rollout_samples, client_states, rollout_metrics, generation_time, vllm_idle_wait)
+                    ):
+                        stop_requested = True
+                        break
                     if prompts_consumed:
                         pbar.update(prompts_consumed)
                 else:
@@ -996,8 +1121,11 @@ class GenerateSamplesActor:
                     break
 
             pbar.close()
+            if stop_requested:
+                break
 
-        self.rollout_queue.put("done", block=True)
+        if not stop_requested:
+            self.rollout_queue.put("done", block=True)
 
     def _run_eval(self) -> dict:
         # Independent eval sampling: each knob left unset (None) falls back to the rollout value in
@@ -1024,6 +1152,8 @@ class GenerateSamplesActor:
 
 @ray.remote
 class TrainingActor(BaseRLTrainer):
+    generator_control = None
+
     def __init__(
         self,
         pretrain,
@@ -1036,6 +1166,7 @@ class TrainingActor(BaseRLTrainer):
         rollout_queue,
         rollout_slots,
         critic_model_group=None,
+        generator_control=None,
     ):
         tokenizer = get_tokenizer(pretrain, None, "left", use_fast=not strategy.args.data.disable_fast_tokenizer)
 
@@ -1052,6 +1183,105 @@ class TrainingActor(BaseRLTrainer):
         self._prefix_caching_enabled = getattr(strategy.args.vllm, "enable_prefix_caching", False)
         self.rollout_queue = rollout_queue
         self.rollout_slots = rollout_slots
+        self.generator_control = generator_control
+        self.hot_reload = HotReloadController(getattr(strategy.args.train, "hot_reload_config", None))
+        self._stop_after_step = None
+        self._pending_save_now = False
+
+    def _request_generator_stop(self) -> None:
+        """Signal GenerateSamplesActor to exit cleanly without queue deadlock."""
+        if self.generator_control is not None:
+            ray.get(self.generator_control.request_stop.remote())
+        while True:
+            try:
+                self.rollout_queue.get_nowait()
+            except Exception:
+                break
+        try:
+            self.rollout_slots.put_nowait("stop")
+        except Exception:
+            pass
+
+    def _poll_and_apply_hot_reload(self, global_step: int) -> Tuple[bool, bool]:
+        """Poll the hot-reload control file at a step boundary and apply validated updates.
+
+        Returns ``(should_stop, force_save_now)``.
+        """
+        if not self.hot_reload.enabled:
+            return False, False
+
+        context = HotReloadContext.from_args(self.args)
+        patch = self.hot_reload.poll(global_step=global_step, context=context)
+        if patch is not None:
+            if patch.has_actor_updates:
+                try:
+                    ray.get(
+                        self.actor_model_group.async_run_method(
+                            method_name="apply_hot_reload",
+                            actor_lr=patch.actor_lr,
+                            is_correction_mode=patch.is_correction_mode,
+                            is_correction_threshold=patch.is_correction_threshold,
+                        )
+                    )
+                except Exception as exc:
+                    logger.warning(f"[HotReload] Actor update failed at step {global_step}: {exc}")
+                    for key in ("actor_lr", "is_correction_mode", "is_correction_threshold"):
+                        if key in patch.applied:
+                            patch.applied.pop(key, None)
+                            patch.rejected[key] = f"actor apply failed: {exc}"
+                else:
+                    if patch.actor_lr is not None and hasattr(self.args.actor, "adam"):
+                        self.args.actor.adam.lr = patch.actor_lr
+                    if patch.is_correction_mode is not None:
+                        self.args.algo.advantage.is_correction_mode = patch.is_correction_mode
+                    if patch.is_correction_threshold is not None:
+                        self.args.algo.advantage.is_correction_threshold = list(patch.is_correction_threshold)
+
+            if patch.vllm_generate_batch_size is not None:
+                try:
+                    if self.generator_control is not None:
+                        ray.get(
+                            self.generator_control.set_vllm_generate_batch_size.remote(patch.vllm_generate_batch_size)
+                        )
+                except Exception as exc:
+                    logger.warning(f"[HotReload] Generator capacity update failed at step {global_step}: {exc}")
+                    patch.applied.pop("vllm_generate_batch_size", None)
+                    patch.rejected["vllm_generate_batch_size"] = f"generator apply failed: {exc}"
+                else:
+                    self.args.rollout.vllm_generate_batch_size = patch.vllm_generate_batch_size
+                    if patch.vllm_generate_batch_size > self.args.rollout.batch_size:
+                        self.args.train.partial_rollout_enable = True
+
+            if patch.save_steps is not None:
+                self.args.ckpt.save_steps = patch.save_steps
+
+            if patch.trigger_save_now:
+                self._pending_save_now = True
+
+            if patch.stop_after_step_set:
+                self._stop_after_step = patch.stop_after_step
+
+            if patch.applied:
+                logger.info(
+                    f"[HotReload] step={global_step} sha256={patch.sha256[:12]} applied={patch.applied}"
+                )
+            if patch.rejected:
+                logger.warning(
+                    f"[HotReload] step={global_step} sha256={patch.sha256[:12]} rejected={patch.rejected}"
+                )
+            self.hot_reload.write_receipt(
+                step=global_step,
+                sha256=patch.sha256,
+                applied=patch.applied,
+                rejected=patch.rejected,
+            )
+
+        should_stop = self._stop_after_step is not None and global_step >= self._stop_after_step
+        force_save_now = False
+        if self._pending_save_now and global_step > 0 and self._latest_client_states:
+            force_save_now = True
+            self._pending_save_now = False
+        return should_stop, force_save_now
 
     def fit(self, global_step: int = 0) -> None:
         if os.environ.get("MOLT_TRAINER_WARMUP", "0") == "1":
@@ -1086,6 +1316,34 @@ class TrainingActor(BaseRLTrainer):
 
             rollout_samples, client_states, rollout_metrics, generation_time, vllm_idle_wait = payload
 
+            # Step-boundary hot-reload poll (pre-step): catches edits written while the
+            # trainer waited on rollout_queue.get() (e.g., right after Global step t was
+            # logged). Unchanged files are a <0.1ms stat() no-op.
+            should_stop_pre, force_save_pre = self._poll_and_apply_hot_reload(global_step)
+            if force_save_pre:
+                prev_states = dict(self._latest_client_states)
+                prev_states["global_step"] = global_step
+                saved = self._save_checkpoint_at_step(global_step, prev_states, force_hf_export=True)
+                if saved:
+                    logger.info(
+                        f"[HotReload][ckpt] On-demand checkpoint saved at step {global_step} (force_hf_export=True)."
+                    )
+            if should_stop_pre:
+                if global_step > 0:
+                    prev_states = dict(self._latest_client_states)
+                    prev_states["global_step"] = global_step
+                    self._save_checkpoint_at_step(
+                        global_step,
+                        prev_states,
+                        force_hf_export=bool(getattr(self.args.ckpt, "save_hf", False)),
+                    )
+                logger.info(
+                    f"[HotReload] Clean graceful stop before step {global_step + 1} "
+                    f"(stop_after_step={self._stop_after_step})."
+                )
+                self._request_generator_stop()
+                break
+
             # Batch consumed => free one token to allow generator to produce next batch.
             # --train.force_sync_mode defers this until AFTER train_step (which updates the
             # actor and refits vLLM), so the generator waits for the fresh weights before
@@ -1098,8 +1356,6 @@ class TrainingActor(BaseRLTrainer):
                 self.rollout_slots.put(global_step, block=True)
 
             status, global_step = self.train_step(rollout_samples, global_step)
-            if force_sync:
-                self.rollout_slots.put(global_step, block=True)
             status["timing/generation"] = generation_time
             # Async idle accounting (the real "which side is wasted" signal): in the split
             # actor/vLLM topology these directly attribute the idle the reaper sees.
@@ -1119,7 +1375,27 @@ class TrainingActor(BaseRLTrainer):
 
             client_states.update({"global_step": global_step})
             self._latest_client_states = client_states
-            self.save_logs_and_checkpoints(global_step, status, client_states)
+
+            # Step-boundary hot-reload poll (post-step): runs strictly after Global step t
+            # finishes and before releasing the force_sync slot or saving checkpoints.
+            should_stop, force_save_now = self._poll_and_apply_hot_reload(global_step)
+            if force_sync and not should_stop:
+                self.rollout_slots.put(global_step, block=True)
+
+            self.save_logs_and_checkpoints(
+                global_step,
+                status,
+                client_states,
+                force_save=force_save_now or should_stop,
+                force_hf_export=force_save_now or (should_stop and bool(getattr(self.args.ckpt, "save_hf", False))),
+            )
+            if should_stop:
+                logger.info(
+                    f"[HotReload] Clean graceful stop after global_step={global_step} "
+                    f"(stop_after_step={self._stop_after_step})."
+                )
+                self._request_generator_stop()
+                break
 
         if self.wandb_logger:
             self.wandb_logger.close()
@@ -1182,6 +1458,12 @@ class RLTrainer:
             self.rollout_slots.put(0, block=True)
 
         vllm_lock = VLLMLock.remote()
+        hot_reload_cfg = getattr(strategy.args.train, "hot_reload_config", None)
+        generator_control = (
+            GeneratorControl.remote(getattr(strategy.args.rollout, "vllm_generate_batch_size", None))
+            if hot_reload_cfg
+            else None
+        )
 
         from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
@@ -1195,6 +1477,7 @@ class RLTrainer:
             rollout_queue=self.rollout_queue,
             rollout_slots=self.rollout_slots,
             router_url=router_url,
+            generator_control=generator_control,
             **generate_kwargs,
         )
 
@@ -1212,6 +1495,7 @@ class RLTrainer:
                 rollout_queue=self.rollout_queue,
                 rollout_slots=self.rollout_slots,
                 critic_model_group=critic_model_group,
+                generator_control=generator_control,
             )
 
     def run_eval_only(self) -> dict:

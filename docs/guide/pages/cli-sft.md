@@ -55,6 +55,8 @@
 | `--ckpt.output_dir` | `"./ckpt"` | Directory for the final consolidated HF safetensors export. |
 | `--ckpt.save_steps` | `-1` | Save a resumable checkpoint every N steps; -1 disables it. |
 | `--ckpt.save_hf` | `False` | Also export an HF-format snapshot alongside each resumable checkpoint. |
+| `--ckpt.save_hf_steps` | `1` | When --ckpt.save_hf is set, export HF safetensors only on steps divisible by N (default 1 = every save). |
+| `--ckpt.async_save_hf` | `False` | Consolidate HF safetensors asynchronously in a rank-0 background subprocess from the DCP model shards. |
 | `--ckpt.disable_final_save` | `False` | Skip the final consolidated HF export after training. Useful for smoke tests. |
 | `--ckpt.path` | `"./ckpt/checkpoints_sft"` | Directory for resumable FSDP/DCP training checkpoints (optimizer + scheduler state). |
 | `--ckpt.max_num` | `3` | How many checkpoints to keep; older ones pruned (\<=0 keeps all). Applies to the HF exports (--ckpt.save_hf, versioned under ckpt.path/_hf/\<step\>) and, unless --ckpt.dcp_max_num is set, to the DCP resumable checkpoints too. |

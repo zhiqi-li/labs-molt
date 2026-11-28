@@ -1039,6 +1039,15 @@ if __name__ == "__main__":
         default=False,
         help="After each vLLM weight broadcast, warn which params vLLM did NOT refresh (stale rollout weights).",
     )
+    parser.add_argument(
+        "--train.hot_reload_config",
+        type=str,
+        default=None,
+        help="Optional JSON control file polled strictly at step boundaries to live-update actor_lr, "
+        "is_correction_mode/threshold, vllm_generate_batch_size, save_steps, trigger_save_now, or "
+        "stop_after_step without restarting the cluster. Unset disables hot-reload completely; "
+        "audit receipts are appended to <path>.applied.jsonl.",
+    )
 
     # Eval
     parser.add_argument("--eval.dataset", type=str, default=None, help="Path to the evaluation dataset")
