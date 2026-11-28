@@ -35,6 +35,12 @@ from vllm import SamplingParams
 
 from molt.agents.base import _first_scalar as _to_scalar  # dedupe: same tensor/list/scalar normalizer
 from molt.trainer.algorithm.experience import Experience, get_model_parallel_size
+from molt.trainer.rollout.eval_scheduler import (
+    EvalDispatchScheduler,
+    load_duration_map,
+    parse_profile_caps,
+    pick_least_loaded_runners,
+)
 from molt.trainer.rollout.partial_rollout_opt import (
     LPTDurationEstimator,
     PromptBaselineTracker,
@@ -531,6 +537,17 @@ class SamplesGenerator:
         if getattr(self, "_eval_dataloader_iter", None) is None:
             self._eval_dataloader_iter = iter(self.eval_dataloader)
 
+        dynamic_env = os.environ.get("MOLT_EVAL_DYNAMIC_DISPATCH", "").strip().lower()
+        if dynamic_env in ("1", "true", "yes", "on"):
+            try:
+                return self._generate_eval_dynamic(
+                    dataloader_iter=self._eval_dataloader_iter,
+                    default_max_inflight=self.args.rollout.num_runners or eval_batch_size,
+                    **generate_kwargs,
+                )
+            finally:
+                self._eval_dataloader_iter = None
+
         all_experiences: List[Experience] = []
         try:
             while True:
@@ -547,6 +564,142 @@ class SamplesGenerator:
             self._eval_dataloader_iter = None
 
         return all_experiences
+
+    def _generate_eval_dynamic(
+        self,
+        dataloader_iter,
+        default_max_inflight: int,
+        **generate_kwargs,
+    ) -> List[Experience]:
+        """Bounded, profile-aware LPT streaming dispatch for evaluation.
+
+        Keeps total in-flight prompt groups <= ``MOLT_EVAL_MAX_INFLIGHT`` and per-profile
+        in-flight groups <= ``MOLT_EVAL_PROFILE_CAPS`` so vLLM never KV-thrashes and
+        hardware-leased profiles (RoboTwin/RoboDojo GPU leases, LIBERO CPU leases) never
+        spin-wait or hit lease timeouts.
+        """
+        items = []
+        for _, batch_prompts, batch_labels, batch_images, batch_tools in dataloader_iter:
+            for prompt, label, img, tool in zip(batch_prompts, batch_labels, batch_images, batch_tools):
+                items.append((prompt, label, img, tool))
+        if not items:
+            return []
+
+        raw_max = os.environ.get("MOLT_EVAL_MAX_INFLIGHT", "").strip()
+        max_inflight = int(raw_max) if raw_max else int(default_max_inflight)
+        profile_caps = parse_profile_caps(os.environ.get("MOLT_EVAL_PROFILE_CAPS", ""))
+        duration_map = load_duration_map(os.environ.get("MOLT_EVAL_DURATION_MAP", ""))
+        scheduler = EvalDispatchScheduler(
+            items,
+            max_inflight=max_inflight,
+            profile_caps=profile_caps,
+            duration_map=duration_map,
+        )
+
+        sampling_params = SamplingParams(
+            temperature=generate_kwargs.get("temperature", 1.0),
+            top_p=generate_kwargs.get("top_p", 1.0),
+            top_k=generate_kwargs.get("top_k", -1),
+            max_tokens=generate_kwargs.get("max_new_tokens"),
+            min_tokens=generate_kwargs.get("min_new_tokens", 1),
+            skip_special_tokens=generate_kwargs.get("skip_special_tokens", False),
+            logprobs=generate_kwargs.get("top_logprobs") or 1,
+        )
+        truncate_length = generate_kwargs.get("max_len", 2048)
+        n_samples = generate_kwargs.get("n_samples_per_prompt", self.args.rollout.n_samples_per_prompt)
+
+        pin_engines = os.environ.get("MOLT_DIRECT_ENGINE_PINNED", "").strip() == "1"
+        num_engines = getattr(self.args.vllm, "num_engines", None) if pin_engines else None
+
+        t0 = time.monotonic()
+        logger.info(
+            f"[eval-dispatch] start: total={scheduler.total_items} max_inflight={scheduler.max_inflight} "
+            f"caps={scheduler.profile_caps} profiles={scheduler.total_per_profile} "
+            f"duration_map_entries={len(duration_map)} runners={len(self.agent_runners)} "
+            f"pinned_engines={num_engines}"
+        )
+
+        actor_inflight = [0] * len(self.agent_runners)
+        inflight_meta = {}
+        accepted_experiences: List[Experience] = []
+        drop_counts: Dict[str, int] = defaultdict(int)
+        pbar = tqdm(range(scheduler.total_items), desc="Generate eval samples (dynamic)")
+        last_log_t = t0
+        next_pct_log = 10
+
+        def _fill_slots() -> None:
+            while True:
+                item = scheduler.next_dispatchable()
+                if item is None:
+                    break
+                runner_idxs, self._rr = pick_least_loaded_runners(
+                    n_samples, actor_inflight, self._rr, num_engines=num_engines
+                )
+                group_id = uuid4().hex
+                parts = [
+                    self.agent_runners[idx].run_group.remote(
+                        item.prompt,
+                        item.label,
+                        item.image,
+                        sampling_params,
+                        truncate_length,
+                        1,
+                        tools=item.tool,
+                        group_id=group_id,
+                    )
+                    for idx in runner_idxs
+                ]
+                group_ref = _gather_group.remote(*parts)
+                if hasattr(self, "_bootstrap_parts"):
+                    self._bootstrap_parts[group_ref] = parts
+                inflight_meta[group_ref] = (item, runner_idxs, time.monotonic())
+
+        _fill_slots()
+        while inflight_meta:
+            ready_refs, _ = ray.wait(list(inflight_meta.keys()), num_returns=1, timeout=10.0)
+            for ref in ready_refs:
+                item, runner_idxs, t_start = inflight_meta.pop(ref)
+                for idx in runner_idxs:
+                    actor_inflight[idx] = max(0, actor_inflight[idx] - 1)
+                scheduler.mark_done(item.profile, elapsed_seconds=time.monotonic() - t_start)
+
+                group_experiences = self._filter_group(ref, False, drop_counts, **generate_kwargs)
+                if group_experiences:
+                    accepted_experiences.extend(group_experiences)
+                pbar.set_postfix(
+                    {
+                        "done": f"{scheduler.total_completed}/{scheduler.total_items}",
+                        "act": scheduler.total_active,
+                    }
+                )
+                pbar.update()
+            _fill_slots()
+
+            now = time.monotonic()
+            pct = int(100.0 * scheduler.total_completed / max(1, scheduler.total_items))
+            if ready_refs and (pct >= next_pct_log or now - last_log_t >= 60.0):
+                while next_pct_log <= pct:
+                    next_pct_log += 10
+                last_log_t = now
+                logger.info(
+                    f"[eval-dispatch] progress {scheduler.total_completed}/{scheduler.total_items} "
+                    f"({pct}%) elapsed={now - t0:.1f}s drops={dict(drop_counts)} {scheduler.status_summary()}"
+                )
+
+        pbar.close()
+        wall = time.monotonic() - t0
+        obs_means = {
+            p: round(scheduler.observed_sum[p] / scheduler.observed_cnt[p], 1)
+            for p in sorted(scheduler.observed_cnt)
+            if scheduler.observed_cnt[p] > 0
+        }
+        logger.info(
+            f"[eval-dispatch] done: total={scheduler.total_items} completed={scheduler.total_completed} "
+            f"wall={wall:.1f}s drops={dict(drop_counts)} mean_ep_s={obs_means} {scheduler.status_summary()}"
+        )
+        if drop_counts:
+            logger.info(f"Eval rollout drops: {dict(drop_counts)}")
+        return accepted_experiences
 
     @property
     def prompts_drained(self) -> bool:
