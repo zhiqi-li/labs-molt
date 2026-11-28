@@ -20,7 +20,6 @@ Two opt-in hooks:
 from __future__ import annotations
 
 import os
-import threading
 from contextlib import contextmanager
 from typing import Sequence
 
@@ -29,7 +28,7 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 _BLOCKDIAG_CUDNN_INSTALLED = False
-_CP1_PACK_TLS = threading.local()
+_CP1_PACK_DOCS: tuple[int, ...] | None = None
 _META_CU_CACHE: dict[int, tuple[list[int], list[int]]] = {}
 
 
@@ -133,17 +132,22 @@ def install_blockdiag_cudnn() -> None:
 
 @contextmanager
 def cp1_vlm_pack_context(doc_lens: Sequence[int]):
-    """Thread-local context carrying packed per-document lengths for CP=1 VLM full-attention layers."""
-    prev = getattr(_CP1_PACK_TLS, "doc_lens", None)
-    _CP1_PACK_TLS.doc_lens = tuple(int(x) for x in doc_lens if int(x) > 0)
+    """Process-wide context carrying packed per-document lengths for CP=1 VLM full-attention layers.
+
+    Uses a module global (not threading.local) because PyTorch's C++ autograd engine runs
+    activation-checkpointing recompute hooks on a separate worker thread.
+    """
+    global _CP1_PACK_DOCS
+    prev = _CP1_PACK_DOCS
+    _CP1_PACK_DOCS = tuple(int(x) for x in doc_lens if int(x) > 0)
     try:
         yield
     finally:
-        _CP1_PACK_TLS.doc_lens = prev
+        _CP1_PACK_DOCS = prev
 
 
 def current_cp1_vlm_pack_docs() -> tuple[int, ...] | None:
-    return getattr(_CP1_PACK_TLS, "doc_lens", None)
+    return _CP1_PACK_DOCS
 
 
 def install_cp1_vlm_pack_attn(model: torch.nn.Module) -> int:

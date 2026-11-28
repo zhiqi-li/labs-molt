@@ -90,9 +90,8 @@ def _resolve_custom_backend_attn(
     attn_implementation: str, packing_samples: bool, *, is_vlm: bool = False, cp_size: int = 1
 ) -> str:
     if packing_samples:
-        if is_vlm and cp_size > 1:
-            # Qwen3.5 VLM block-diagonal CP packing requires AutoModel's sdpa backend
-            # (which routes through blockdiag_cp FlashAttention varlen kernels).
+        if is_vlm and (cp_size > 1 or os.environ.get("MOLT_VLM_CP1_PACK", "0") == "1"):
+            # Qwen3.5 VLM block-diagonal CP (or CP=1 packed cuDNN) packing requires AutoModel's sdpa backend.
             return "sdpa"
         if attn_implementation == "te":
             return "te"
@@ -520,7 +519,8 @@ class BaseModel(nn.Module):
         # Covers both the dense full-layer path and the MoE parallelizer's apply_ac.
         _partial_ac_stride = int(os.environ.get("MOLT_PARTIAL_AC_STRIDE", "0") or "0")
         _ac_num_layers = os.environ.get("MOLT_AC_NUM_LAYERS", "")
-        _partial_ac = _partial_ac_stride > 1 or _ac_num_layers != ""
+        _ac_mlp_only = os.environ.get("MOLT_AC_MLP_ONLY", "0") == "1"
+        _partial_ac = _partial_ac_stride > 1 or _ac_num_layers != "" or _ac_mlp_only
 
         def _ac_kept(n_layers: int) -> set:
             if _ac_num_layers != "":
@@ -553,11 +553,38 @@ class BaseModel(nn.Module):
 
             _orig_apply_full_ac = _ac_mod.apply_full_layer_checkpointing_to_layers
 
+            def _wrap_mlp_ac(layer) -> bool:
+                from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+                    CheckpointImpl,
+                    checkpoint_wrapper,
+                )
+                mlp = getattr(layer, "mlp", None)
+                if mlp is None:
+                    return False
+                layer.mlp = checkpoint_wrapper(
+                    mlp, checkpoint_impl=CheckpointImpl.NO_REENTRANT, preserve_rng_state=False
+                )
+                return True
+
             def _partial_full_ac(model, layers, *a, **kw):
-                keep = _ac_kept(len(layers))
-                kept = [ly for i, ly in enumerate(layers) if i in keep]
-                _log_partial_ac("dense", len(kept), len(layers))
-                return _orig_apply_full_ac(model, kept, *a, **kw)
+                # Filter out frozen modules (e.g. frozen ViT visual.blocks on VLMs) so
+                # MOLT_AC_NUM_LAYERS=K counts ONLY trainable LLM decoder layers.
+                trainable = [ly for ly in layers if any(p.requires_grad for p in ly.parameters())]
+                target = trainable if trainable else list(layers)
+                if _ac_mlp_only and _ac_num_layers == "" and _partial_ac_stride <= 1:
+                    n_mlp = sum(1 for ly in target if _wrap_mlp_ac(ly))
+                    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                        print(f"[PartialAC] dense: MLP-only AC on {n_mlp}/{len(target)} decoder layers (0% Attn/GDN recompute)", flush=True)
+                    return None
+                keep = _ac_kept(len(target))
+                kept = [ly for i, ly in enumerate(target) if i in keep]
+                if _ac_mlp_only:
+                    n_mlp = sum(1 for i, ly in enumerate(target) if i not in keep and _wrap_mlp_ac(ly))
+                    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                        print(f"[PartialAC] dense: hybrid {len(kept)} full/SAC + {n_mlp} MLP-only / {len(target)} decoder layers", flush=True)
+                else:
+                    _log_partial_ac("dense", len(kept), len(target))
+                return _orig_apply_full_ac(model, kept, *a, **kw) if kept else None
 
             _ac_mod.apply_full_layer_checkpointing_to_layers = _partial_full_ac
             _par_mod.apply_full_layer_checkpointing_to_layers = _partial_full_ac
@@ -565,6 +592,8 @@ class BaseModel(nn.Module):
             _orig_moe_apply_ac = _moe_par_mod.apply_ac
 
             def _partial_moe_apply_ac(model, *a, **kw):
+                if _ac_num_layers == "" and _partial_ac_stride <= 1:
+                    return _orig_moe_apply_ac(model, *a, **kw)
                 blocks = [blk for _, _, blk in iter_transformer_and_mtp_blocks(model)]
                 keep = _ac_kept(len(blocks))
                 for i, blk in enumerate(blocks):
@@ -582,7 +611,7 @@ class BaseModel(nn.Module):
                 attn_implementation=attn_for_from_pretrained,
                 distributed_setup=dist_setup,
                 use_liger_kernel=False,
-                has_packed_sequence=packing_samples and not (self.is_vlm and self.cp_size > 1),
+                has_packed_sequence=packing_samples and not (self.is_vlm and (self.cp_size > 1 or os.environ.get("MOLT_VLM_CP1_PACK", "0") == "1")),
                 force_hf=False,
                 freeze_config={"freeze_vision_tower": True} if freeze_visual_encoder else None,
                 peft_config=self.peft_config,
@@ -853,6 +882,15 @@ class BaseModel(nn.Module):
             position_ids = packed_pos_ids
             forward_attention_mask = None
             attn_kwargs = {"_packed_seq_ids": packed_seq_ids}
+            if len(doc_lens) > 1:
+                import itertools
+                cu = [0] + list(itertools.accumulate(doc_lens))
+                attn_kwargs["packed_token_indices"] = torch.arange(
+                    packed_len, device=packed_ids.device, dtype=torch.long
+                )
+                attn_kwargs["cu_seqlens"] = torch.tensor(
+                    cu, device=packed_ids.device, dtype=torch.long
+                )
             clean_mm = {k: v for k, v in mm_inputs.items() if k not in ("mm_token_type_ids", "token_type_ids")}
             if clean_mm and self._image_token_id is not None:
                 tt = (packed_ids == self._image_token_id).to(torch.int32)

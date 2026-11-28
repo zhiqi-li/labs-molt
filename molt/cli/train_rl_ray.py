@@ -79,6 +79,7 @@ def _ray_runtime_env_vars():
         "MOLT_CP_SDPA_BACKEND",
         "MOLT_VLM_CP1_PACK",
         "MOLT_SAC_SAVE_ATTN",
+        "MOLT_AC_MLP_ONLY",
         "MOLT_FSDP_PREFETCH",
         "MOLT_SKIP_EMPTY_CACHE",
         "MOLT_MOE_FUSED_NORMS",
