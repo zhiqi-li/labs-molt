@@ -85,6 +85,7 @@ def _ray_runtime_env_vars():
         "MOLT_SEQ_ALIGN",
         "MOLT_DEFER_GRAD_SYNC",
         "MOLT_VLLM_FP32_GDN_GATES",
+        "MOLT_VLLM_FP8_ROUTED_EXPERTS",
         "MOLT_FP32_LM_HEAD",
         "MOLT_FP32_RESIDUAL",
         "MOLT_TRAINER_WARMUP",
@@ -171,6 +172,7 @@ def train(args):
             pipeline_parallel_size=getattr(args.vllm, "pipeline_parallel_size", 1),
             data_parallel_size=getattr(args.vllm, "data_parallel_size", 1),
             max_logprobs=args.algo.advantage.score_centering_top_k,
+            fp8_routed_experts=getattr(args.vllm, "fp8_routed_experts", None),
         )
 
     # Rollout gateway: serve each engine's OpenAI API + the real vllm-router in front of them.
@@ -789,6 +791,16 @@ if __name__ == "__main__":
         "(Qwen3.6-MoE). Lossless (target verifies every token). 1 is a good default.",
     )
     parser.add_argument("--vllm.dtype", type=str, default="bfloat16", help="vLLM inference dtype")
+    parser.add_argument(
+        "--vllm.fp8_routed_experts",
+        type=str,
+        choices=("off", "per_block", "per_channel", "per_tensor"),
+        default=None,
+        help="Online-quantize ONLY routed MoE expert weights in vLLM to FP8 while keeping "
+        "shared_expert, attention, GDN linear attention, router/gate, ViT vision tower, "
+        "embeddings, lm_head, and KV cache in BF16/FP32. Falls back to "
+        "MOLT_VLLM_FP8_ROUTED_EXPERTS when omitted; pass 'off' to force-disable (default: off).",
+    )
     parser.add_argument(
         "--vllm.gpu_memory_utilization",
         type=float,

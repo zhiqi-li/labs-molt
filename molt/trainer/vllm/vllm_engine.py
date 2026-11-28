@@ -82,6 +82,61 @@ def _async_engine_arg_names():
     }
 
 
+_FP8_ROUTED_EXPERTS_MODES = {
+    "per_block": "fp8_per_block",
+    "fp8_per_block": "fp8_per_block",
+    "block": "fp8_per_block",
+    "1": "fp8_per_block",
+    "true": "fp8_per_block",
+    "per_channel": "fp8_per_channel",
+    "fp8_per_channel": "fp8_per_channel",
+    "channel": "fp8_per_channel",
+    "per_tensor": "fp8_per_tensor",
+    "fp8_per_tensor": "fp8_per_tensor",
+    "tensor": "fp8_per_tensor",
+}
+
+
+def resolve_fp8_routed_experts_mode(mode: Optional[str]) -> Optional[str]:
+    """Resolve CLI/env FP8 routed-experts mode into a vLLM online MoE shorthand.
+
+    Returns ``None`` when disabled (``None``, ``""``, ``"off"``, ``"0"``, ``"false"``),
+    or one of ``"fp8_per_block"``, ``"fp8_per_channel"``, ``"fp8_per_tensor"``.
+    """
+    if mode is None:
+        return None
+    normalized = str(mode).strip().lower()
+    if normalized in ("", "off", "0", "false", "none"):
+        return None
+    resolved = _FP8_ROUTED_EXPERTS_MODES.get(normalized)
+    if resolved is None:
+        raise ValueError(
+            "vllm.fp8_routed_experts must be one of {'off', 'per_block', 'per_channel', 'per_tensor'}, "
+            f"got {mode!r}."
+        )
+    return resolved
+
+
+def build_fp8_routed_experts_engine_kwargs(mode: Optional[str]) -> dict[str, Any]:
+    """Build vLLM EngineArgs overrides for FP8 routed-MoE-only online quantization.
+
+    Quantizes ONLY ``RoutedExperts`` (``quantization_config={"moe": ...}`` with
+    ``linear`` omitted/``None``), keeping shared_expert, attention, GDN linear
+    attention, router/gate, ViT vision tower, embeddings, and lm_head in their
+    unquantized BF16/FP32 precision. Strictly pins ``kv_cache_dtype="auto"``
+    (BF16 KV cache; FP8 KV cache is forbidden) and does not alter CUDA-graph
+    compilation mode.
+    """
+    resolved = resolve_fp8_routed_experts_mode(mode)
+    if resolved is None:
+        return {}
+    return {
+        "quantization": "online",
+        "quantization_config": {"moe": resolved},
+        "kv_cache_dtype": "auto",
+    }
+
+
 def _filter_vllm_engine_kwargs(kwargs: dict) -> dict:
     supported_args = _async_engine_arg_names()
     if supported_args is None:
@@ -328,6 +383,7 @@ def create_vllm_engines(
     pipeline_parallel_size: int = 1,
     data_parallel_size: int = 1,
     max_logprobs: int = 0,
+    fp8_routed_experts: Optional[str] = None,
 ):
     """Spin up a set of vLLM Ray actors on a dedicated placement group.
 
@@ -582,6 +638,25 @@ def create_vllm_engines(
             hf_overrides = dict(actor_kwargs.get("hf_overrides") or {})
             hf_overrides.setdefault("head_dtype", "float32")
             actor_kwargs["hf_overrides"] = hf_overrides
+
+        effective_fp8_mode = fp8_routed_experts
+        if effective_fp8_mode is None:
+            effective_fp8_mode = os.environ.get("MOLT_VLLM_FP8_ROUTED_EXPERTS")
+        fp8_kwargs = build_fp8_routed_experts_engine_kwargs(effective_fp8_mode)
+        if fp8_kwargs:
+            supported_args = _async_engine_arg_names()
+            if supported_args is not None:
+                missing_fp8_args = [k for k in ("quantization", "quantization_config") if k not in supported_args]
+                if missing_fp8_args:
+                    raise RuntimeError(
+                        "vllm.fp8_routed_experts requires vLLM AsyncEngineArgs support for "
+                        f"{missing_fp8_args}, which is absent in vLLM {vllm.__version__}."
+                    )
+            if actor_kwargs.get("kv_cache_dtype") not in (None, "auto"):
+                raise ValueError(
+                    f"vllm.fp8_routed_experts forbids non-auto kv_cache_dtype={actor_kwargs.get('kv_cache_dtype')!r}."
+                )
+            actor_kwargs.update(fp8_kwargs)
 
         vllm_engines.append(
             RolloutRayActor.options(

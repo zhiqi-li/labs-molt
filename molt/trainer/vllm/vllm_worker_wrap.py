@@ -155,7 +155,34 @@ class WorkerWrap:
         if not loaded:
             return None
         held = {name for name, param in self.model_runner.model.named_parameters() if param.is_floating_point()}
-        return sorted(held - loaded) if loaded <= held else None
+        if not (loaded <= held):
+            return None
+        derived_scales = _online_derived_scale_params(held, loaded)
+        return sorted(held - (loaded | derived_scales))
+
+
+def _online_derived_scale_params(held: set[str], loaded: set[str]) -> set[str]:
+    """Return online-quantized MoE scale params whose parent BF16 weight was loaded.
+
+    With online FP8 routed-experts quantization, the trainer broadcasts BF16 expert
+    weights (``w13_weight`` / ``w2_weight``) and vLLM's ``process_weights_after_loading``
+    recomputes ``w13_weight_scale[_inv]`` / ``w2_weight_scale[_inv]`` in place. Those
+    derived scale tensors are refreshed iff their parent weight was assigned.
+    """
+    derived = set()
+    for name in held:
+        for suffix in (
+            ".w13_weight_scale_inv",
+            ".w2_weight_scale_inv",
+            ".w13_weight_scale",
+            ".w2_weight_scale",
+        ):
+            if name.endswith(suffix):
+                parent = name[: -len("_scale_inv")] if suffix.endswith("_scale_inv") else name[: -len("_scale")]
+                if parent in loaded:
+                    derived.add(name)
+                break
+    return derived
 
 
 def _cast_gdn_gates_fp32(model, *, quiet: bool = False) -> int:
