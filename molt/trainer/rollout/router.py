@@ -302,7 +302,9 @@ class RouterGenerateClient:
     def resolve_priority(self, session_id: Optional[str] = None) -> int:
         if not self._priority_scheduling:
             return 0
-        gid = (self._session_to_group.get(session_id) if session_id else None) or _CURRENT_GROUP_ID.get()
+        from molt.trainer.rollout import router as _router_mod
+
+        gid = (self._session_to_group.get(session_id) if session_id else None) or _router_mod._CURRENT_GROUP_ID.get()
         return self._group_priorities.get(gid, 0) if gid is not None else 0
 
     def discard_session(self, session_id: str) -> None:
@@ -623,6 +625,7 @@ class AgentRunnerActor:
         baseline) + rollout_id (per rollout; multi-turn step-samples share it). A failed/unusable
         rollout is reported with its drop reason, never raised: training then drops its whole group
         and refills the slot, eval keeps the rest (``SamplesGenerator._filter_group``)."""
+        from molt.trainer.rollout import router as _router_mod
         from molt.trainer.rollout.samples_generator import SamplesGenerator
 
         group_id = group_id or uuid4().hex
@@ -631,7 +634,7 @@ class AgentRunnerActor:
             active_counts = {}
             self._active_group_counts = active_counts
         active_counts[group_id] = active_counts.get(group_id, 0) + 1
-        token = _CURRENT_GROUP_ID.set(group_id)
+        token = _router_mod._CURRENT_GROUP_ID.set(group_id)
         try:
             tasks = [
                 self._runner.execute(
@@ -648,7 +651,7 @@ class AgentRunnerActor:
             ]
             gathered = await asyncio.gather(*tasks, return_exceptions=True)
         finally:
-            _CURRENT_GROUP_ID.reset(token)
+            _router_mod._CURRENT_GROUP_ID.reset(token)
             remaining = active_counts.get(group_id, 1) - 1
             if remaining <= 0:
                 active_counts.pop(group_id, None)
