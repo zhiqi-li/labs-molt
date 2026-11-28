@@ -567,10 +567,10 @@ class BaseModel(nn.Module):
                 return True
 
             def _partial_full_ac(model, layers, *a, **kw):
-                # Filter out frozen modules (e.g. frozen ViT visual.blocks on VLMs) so
-                # MOLT_AC_NUM_LAYERS=K counts ONLY trainable LLM decoder layers.
-                trainable = [ly for ly in layers if any(p.requires_grad for p in ly.parameters())]
-                target = trainable if trainable else list(layers)
+                # Filter out ViT vision encoder blocks (freeze_vision_tower runs AFTER apply_ac!)
+                # so MOLT_AC_NUM_LAYERS=K and MOLT_AC_MLP_ONLY count ONLY LLM decoder layers.
+                llm_layers = [ly for ly in layers if "Vision" not in type(ly).__name__]
+                target = llm_layers if llm_layers else list(layers)
                 if _ac_mlp_only and _ac_num_layers == "" and _partial_ac_stride <= 1:
                     n_mlp = sum(1 for ly in target if _wrap_mlp_ac(ly))
                     if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
@@ -796,9 +796,10 @@ class BaseModel(nn.Module):
             if self.packing_samples and indices is not None:
                 per_token = per_token.index_select(0, indices)  # drop pad tokens for the packed order
                 if pad_to_tokens is not None:
-                    # Match the EP-equalized pack. Expert 0, not the -1 sentinel: Gate
-                    # gathers routing weights before padding_mask drops these rows.
-                    per_token = F.pad(per_token, (0, 0, 0, 0, 0, pad_to_tokens - per_token.shape[0]))
+                    # VLM CP=1 pack uses -1 sentinel (matching CP>1) so RouterReplay keeps live balanced
+                    # routing on pad tokens instead of flooding Expert 0 with 8x copies (which causes NaN).
+                    pad_val = -1 if getattr(self, "_vlm_packed_len", None) is not None else 0
+                    per_token = F.pad(per_token, (0, 0, 0, 0, 0, pad_to_tokens - per_token.shape[0]), value=pad_val)
         if per_token.shape[1] <= max(global_ids):
             raise ValueError(
                 f"rollout routing has {per_token.shape[1]} layers but a MoE gate maps to global "
@@ -1379,38 +1380,38 @@ def _fla_rms_norm_gated_forward(self, hidden_states: torch.Tensor, gate: torch.T
 
 
 def _make_sac_attn_full_ac(ac_mod):
-    """AutoModel's ``apply_full_layer_checkpointing_to_layers`` saving attention outputs (MOLT_SAC_SAVE_ATTN=1)."""
-    import functools
+    """Bulletproof attention-saving AC (MOLT_SAC_SAVE_ATTN=1) compatible with FSDP2 + PyTorch 2.14.
 
+    Instead of TorchDispatch SAC (which hits FSDP2 profiler._record_function_enter_new mismatches),
+    full-attention decoder layers checkpoint ONLY ``layer.mlp`` (0% Attention recompute, ~70% layer
+    VRAM saved), while GatedDeltaNet / non-self_attn layers use AutoModel's normal full-layer AC.
+    """
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl, checkpoint_wrapper
-    from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
 
-    from molt.models.b200_attn import attention_save_ops
-
-    save_ops: set = set()
-
-    def policy(ctx, func, *args, **kwargs):
-        return CheckpointPolicy.MUST_SAVE if func in save_ops else CheckpointPolicy.PREFER_RECOMPUTE
-
-    def contexts():
-        f1, r1 = ac_mod.sdpa_backend_snapshot_context_fn()
-        f2, r2 = create_selective_checkpoint_contexts(policy)
-        return _nested_ctx(f1, f2), _nested_ctx(r1, r2)
+    orig_apply = ac_mod.apply_full_layer_checkpointing_to_layers
 
     def apply(model, layers):
-        save_ops.update(attention_save_ops())
-        context_fn = functools.partial(ac_mod.transformer_engine_attention_backend_snapshot_context_fn, contexts)
-        for index, layer in enumerate(layers):
-            if isinstance(layer, ac_mod.CheckpointWrapper):
+        full_ac_layers = []
+        n_attn_saved = 0
+        for layer in layers:
+            if "Vision" in type(layer).__name__:
                 continue
-            wrapped = checkpoint_wrapper(
-                layer, checkpoint_impl=CheckpointImpl.NO_REENTRANT, context_fn=context_fn, preserve_rng_state=True
-            )
-            if not ac_mod._replace_child_module(model, layer, wrapped):
-                raise RuntimeError(f"Could not replace layer {index} with an activation checkpoint wrapper.")
-            layers[index] = wrapped
+            if getattr(layer, "self_attn", None) is not None and getattr(layer, "mlp", None) is not None:
+                layer.mlp = checkpoint_wrapper(
+                    layer.mlp, checkpoint_impl=CheckpointImpl.NO_REENTRANT, preserve_rng_state=False
+                )
+                n_attn_saved += 1
+            else:
+                full_ac_layers.append(layer)
         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-            print(f"[SAC] {len(layers)} layers save attention outputs: {sorted(str(o) for o in save_ops)}", flush=True)
+            print(
+                f"[SAC] {n_attn_saved} full-attn layers save attention (MLP-only AC) + "
+                f"{len(full_ac_layers)} GDN layers full AC",
+                flush=True,
+            )
+        if full_ac_layers:
+            return orig_apply(model, full_ac_layers)
+        return None
 
     return apply
 
