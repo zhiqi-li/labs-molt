@@ -328,6 +328,7 @@ def create_vllm_engines(
     pipeline_parallel_size: int = 1,
     data_parallel_size: int = 1,
     max_logprobs: int = 0,
+    scheduling_policy: str = "fcfs",
 ):
     """Spin up a set of vLLM Ray actors on a dedicated placement group.
 
@@ -478,6 +479,10 @@ def create_vllm_engines(
             actor_kwargs["max_num_batched_tokens"] = max_num_batched_tokens
         if async_scheduling is not None:
             actor_kwargs["async_scheduling"] = async_scheduling
+        if scheduling_policy and scheduling_policy != "fcfs":
+            # vLLM v1 priority scheduler: lower integer priority = scheduled earlier & protected
+            # from KV-cache preemption. Required before sending non-zero `priority` on requests.
+            actor_kwargs["scheduling_policy"] = scheduling_policy
 
         if mm_encoder_attn_backend:
             actor_kwargs["mm_encoder_attn_backend"] = mm_encoder_attn_backend

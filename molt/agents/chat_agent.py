@@ -249,6 +249,10 @@ class ChatAgentRunner(Runner):
     ):
         await self._ensure_server(llm_engine, hf_tokenizer, max_length, sampling_params)
         session_id = uuid4().hex
+        if hasattr(llm_engine, "register_session_group"):
+            from molt.trainer.rollout.router import _CURRENT_GROUP_ID
+
+            llm_engine.register_session_group(session_id, _CURRENT_GROUP_ID.get())
         messages = await asyncio.to_thread(_wire_messages, prompt, images)
         # Scalar view of the task for grading/logging (and Trajectory.prompt): the last user
         # turn's text — taken from the RAW row (wire messages may have inlined its images).

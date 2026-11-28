@@ -30,6 +30,7 @@ trainer round-robins prompts across a list of them (``--rollout.num_runners``).
 
 import asyncio
 import base64
+import contextvars
 import hashlib
 import io
 import json
@@ -39,11 +40,19 @@ import time
 from collections import OrderedDict
 from copy import deepcopy
 from types import SimpleNamespace
+from typing import Optional
 from uuid import uuid4
 
 import aiohttp
 import numpy as np
 import ray
+
+# Active rollout group id for the current asyncio task (set by AgentRunnerActor.run_group).
+# Lets RouterGenerateClient resolve dynamic straggler/aging priority transparently for both
+# StepEnvRunner (direct call) and ChatAgentRunner (session registered at execute()).
+_CURRENT_GROUP_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "molt_current_group_id", default=None
+)
 
 
 @ray.remote(num_cpus=1)
@@ -256,7 +265,15 @@ class RouterGenerateClient:
     # rebuilt by _align_features_to_canonical anyway. Off by default; the engine-side mm cache stays off.
     RENDER_CACHE_SESSIONS = 16
 
-    def __init__(self, http_client, *, model_name="policy", image_token_id=None, engine_urls=None):
+    def __init__(
+        self,
+        http_client,
+        *,
+        model_name="policy",
+        image_token_id=None,
+        engine_urls=None,
+        priority_scheduling: bool = False,
+    ):
         self.http = http_client
         self.model_name = model_name
         self.image_token_id = image_token_id  # HF processor's image placeholder id (VLM realign)
@@ -265,11 +282,34 @@ class RouterGenerateClient:
         self._render_cache = OrderedDict()  # session id -> (images, kwargs_data items, mm_hashes items), LRU
         self._delta_mm_on = self._render_cache_on and float(os.environ.get("MOLT_VLLM_MM_CACHE_GB", "0") or 0) > 0
         self._sent_mm_hashes = OrderedDict()  # session id -> (target_base, set[mm_hash]), LRU
+        # Dynamic vLLM priority scheduling (only emits `priority` in request body when True,
+        # since vLLM raises a 400 error if priority != 0 is sent to an FCFS-scheduled engine).
+        self._priority_scheduling = bool(priority_scheduling)
+        self._group_priorities: dict[str, int] = {}
+        self._session_to_group: dict[str, str] = {}
+
+    def register_session_group(self, session_id: str, group_id: Optional[str]) -> None:
+        if session_id and group_id:
+            self._session_to_group[session_id] = group_id
+
+    def set_group_priority(self, group_id: str, priority: int) -> None:
+        if group_id:
+            self._group_priorities[group_id] = int(priority)
+
+    def clear_group_priority(self, group_id: str) -> None:
+        self._group_priorities.pop(group_id, None)
+
+    def resolve_priority(self, session_id: Optional[str] = None) -> int:
+        if not self._priority_scheduling:
+            return 0
+        gid = (self._session_to_group.get(session_id) if session_id else None) or _CURRENT_GROUP_ID.get()
+        return self._group_priorities.get(gid, 0) if gid is not None else 0
 
     def discard_session(self, session_id: str) -> None:
-        """Release per-session cached render features & sent hashes as soon as a rollout ends."""
+        """Release per-session cached render features, sent hashes, and priority mapping on rollout exit."""
         self._render_cache.pop(session_id, None)
         self._sent_mm_hashes.pop(session_id, None)
+        self._session_to_group.pop(session_id, None)
 
     def _engine_for(self, session_id: str | None) -> str | None:
         if not self._engine_urls:
@@ -396,6 +436,9 @@ class RouterGenerateClient:
         # R3 routed_experts are enabled ENGINE-side (create_vllm_engines(enable_return_routed_experts)
         # <- --train.routing_replay); the engine then returns them on the choice, which we decode below.
         body = {"token_ids": list(prompt_token_ids), "sampling_params": _inference_sampling_params(sampling_params)}
+        prio = self.resolve_priority(session_id)
+        if prio != 0:
+            body["priority"] = prio
         if features is not None:
             body["features"] = features
         if self._delta_mm_on and features is not None and isinstance(features.get("kwargs_data"), dict):
@@ -502,7 +545,15 @@ class AgentRunnerActor:
     (``--rollout.num_runners``) parallelizes that work; the trainer round-robins rollouts
     across them (no pool wrapper — just a list + an index)."""
 
-    def __init__(self, agent_path, router_url, *, model_path=None, model_name="policy"):
+    def __init__(
+        self,
+        agent_path,
+        router_url,
+        *,
+        model_path=None,
+        model_name="policy",
+        priority_scheduling: bool = False,
+    ):
         import aiohttp
 
         from molt.agents.base import load_agent_runner  # lazy: router.py is imported by _chat_server
@@ -530,7 +581,11 @@ class AgentRunnerActor:
                 connector=aiohttp.TCPConnector(limit=0),
             )
             self._client = RouterGenerateClient(
-                self._http, model_name=model_name, image_token_id=image_token_id, engine_urls=list(router_url)
+                self._http,
+                model_name=model_name,
+                image_token_id=image_token_id,
+                engine_urls=list(router_url),
+                priority_scheduling=priority_scheduling,
             )
         else:
             self._http = aiohttp.ClientSession(
@@ -538,10 +593,20 @@ class AgentRunnerActor:
                 timeout=aiohttp.ClientTimeout(total=None),
                 connector=aiohttp.TCPConnector(limit=0),
             )
-            self._client = RouterGenerateClient(self._http, model_name=model_name, image_token_id=image_token_id)
+            self._client = RouterGenerateClient(
+                self._http,
+                model_name=model_name,
+                image_token_id=image_token_id,
+                priority_scheduling=priority_scheduling,
+            )
+        self._active_group_counts: dict[str, int] = {}
 
     async def ready(self):
         return True
+
+    async def set_group_priority(self, group_id: str, priority: int) -> None:
+        """Update vLLM scheduling priority for in-flight rollouts of `group_id` (lower = higher priority)."""
+        self._client.set_group_priority(group_id, priority)
 
     async def run_group(
         self, prompt, label, images, sampling_params, max_length, n_samples, tools=None, group_id=None
@@ -561,21 +626,40 @@ class AgentRunnerActor:
         from molt.trainer.rollout.samples_generator import SamplesGenerator
 
         group_id = group_id or uuid4().hex
-        tasks = [
-            self._runner.execute(
-                prompt=prompt,
-                label=label,
-                sampling_params=deepcopy(sampling_params),
-                max_length=max_length,
-                hf_tokenizer=self._tokenizer,
-                llm_engine=self._client,
-                images=images,
-                tools=tools,
-            )
-            for _ in range(n_samples)
-        ]
+        active_counts = getattr(self, "_active_group_counts", None)
+        if active_counts is None:
+            active_counts = {}
+            self._active_group_counts = active_counts
+        active_counts[group_id] = active_counts.get(group_id, 0) + 1
+        token = _CURRENT_GROUP_ID.set(group_id)
+        try:
+            tasks = [
+                self._runner.execute(
+                    prompt=prompt,
+                    label=label,
+                    sampling_params=deepcopy(sampling_params),
+                    max_length=max_length,
+                    hf_tokenizer=self._tokenizer,
+                    llm_engine=self._client,
+                    images=images,
+                    tools=tools,
+                )
+                for _ in range(n_samples)
+            ]
+            gathered = await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            _CURRENT_GROUP_ID.reset(token)
+            remaining = active_counts.get(group_id, 1) - 1
+            if remaining <= 0:
+                active_counts.pop(group_id, None)
+                clear_fn = getattr(getattr(self, "_client", None), "clear_group_priority", None)
+                if callable(clear_fn):
+                    clear_fn(group_id)
+            else:
+                active_counts[group_id] = remaining
+
         results = []
-        for r in await asyncio.gather(*tasks, return_exceptions=True):  # a failed rollout must not sink the group
+        for r in gathered:  # a failed rollout must not sink the group
             if isinstance(r, BaseException):
                 print(f"[runner] dropping failed rollout in group {group_id}: {r!r}", flush=True)
                 results.append((None, "runner_error"))

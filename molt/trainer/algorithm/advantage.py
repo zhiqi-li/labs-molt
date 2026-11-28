@@ -65,6 +65,9 @@ class AdvantageContext:
     length_adaptive_alpha: float | None = None  # alpha of lam = "length_adaptive"
     values: List[torch.Tensor] | None = None  # per experience (B, L) critic V(s) at collection (PPO/gae)
     no_whiten: bool = False  # skip whitening entirely: raw returns (no mean-center, no std)
+    # Optional per-rollout pre-step (F_{t-1}-measurable) baseline for unbiased deferred partial-group
+    # carryover; NaN entries fall back to standard within-group baseline. None = standard path.
+    external_baselines: torch.Tensor | None = None
 
 
 Estimator = Callable[
@@ -191,8 +194,12 @@ def reinforce_baseline(
 ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
     """Group-mean baseline; advantages whitened across the batch."""
     advantages = rewards.clone()
+    ext = ctx.external_baselines
     for group in groups:
-        advantages[group] = rewards[group] - rewards[group].mean()
+        if ext is not None and torch.isfinite(ext[group]).all():
+            advantages[group] = rewards[group] - ext[group].to(rewards.dtype)
+        else:
+            advantages[group] = rewards[group] - rewards[group].mean()
     returns = broadcast_advantages(advantages, ctx)
     return normalize_advantages(returns, ctx), returns
 
@@ -216,8 +223,12 @@ def dr_grpo(
 ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
     """Dr.GRPO (https://arxiv.org/abs/2503.20783): group-mean baseline, no std, no whitening."""
     advantages = rewards.clone()
+    ext = ctx.external_baselines
     for group in groups:
-        advantages[group] = rewards[group] - rewards[group].mean()
+        if ext is not None and torch.isfinite(ext[group]).all():
+            advantages[group] = rewards[group] - ext[group].to(rewards.dtype)
+        else:
+            advantages[group] = rewards[group] - rewards[group].mean()
     returns = broadcast_advantages(advantages, ctx)
     return [ret.clone() for ret in returns], returns
 
@@ -245,9 +256,12 @@ def rloo(
     Each rollout's baseline is the mean of the *other* rollouts in its group: `(sum - r) / (n - 1)`.
     """
     advantages = rewards.clone()
+    ext = ctx.external_baselines
     for group in groups:
         group_rewards = rewards[group]
-        if len(group) > 1:
+        if ext is not None and torch.isfinite(ext[group]).all():
+            advantages[group] = group_rewards - ext[group].to(rewards.dtype)
+        elif len(group) > 1:
             advantages[group] = group_rewards - (group_rewards.sum() - group_rewards) / (len(group) - 1)
         # singleton group: no leave-one-out baseline exists, so the advantage stays the raw
         # reward (REINFORCE without baseline) — intentional, not zeroed.
