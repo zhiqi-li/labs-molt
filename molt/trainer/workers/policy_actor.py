@@ -37,6 +37,7 @@ from molt.models.utils import compute_approx_kl, masked_mean, mismatch_metrics, 
 from molt.trainer.algorithm.experience import Experience, get_model_parallel_size
 from molt.trainer.fsdp import FsdpStrategy
 from molt.trainer.fsdp.refit import gather_full_param
+from molt.trainer.hot_reload import apply_actor_lr_update
 from molt.utils import get_tokenizer
 from molt.utils.distributed_util import stateless_init_process_group, torch_dist_barrier_and_cuda_sync
 from molt.utils.logging_utils import init_logger
@@ -170,6 +171,29 @@ class PolicyTrainer:
             logger.warning(f"perf: MFU unavailable ({exc!r}); reporting memory only.")
 
         torch_dist_barrier_and_cuda_sync()
+
+    def set_actor_lr(self, lr: float) -> float:
+        """Hot-reload actor optimizer LR and scheduler base_lrs at a step boundary."""
+        effective_lr = apply_actor_lr_update(self.actor_optim, self.actor_scheduler, lr)
+        if hasattr(self.args, "actor") and hasattr(self.args.actor, "adam"):
+            self.args.actor.adam.lr = float(lr)
+        return effective_lr
+
+    def update_is_correction(
+        self,
+        *,
+        is_correction_mode: Optional[str] = None,
+        is_correction_threshold: Optional[list] = None,
+    ):
+        """Hot-reload PolicyLoss IS correction mode and/or threshold atomically."""
+        mode, threshold = self.actor_loss_fn.update_is_correction(
+            is_correction_mode=is_correction_mode,
+            is_correction_threshold=is_correction_threshold,
+        )
+        if hasattr(self.args, "algo") and hasattr(self.args.algo, "advantage"):
+            self.args.algo.advantage.is_correction_mode = mode
+            self.args.algo.advantage.is_correction_threshold = list(threshold) if threshold is not None else None
+        return mode, threshold
 
     def _init_vllm_sync_group(self, backend: str):
         """Create a torch process group between trainer rank 0 and all vLLM engine ranks.
@@ -1308,7 +1332,37 @@ class PolicyModelActor(BaseModelActor):
         # never through the controller. A no-op for an already-local experience.
         self.trainer.replay_buffer.append(experience.reload())
 
-    def save_checkpoint(self, tag, client_states=None, metric_value=None, metric_key=None):
+    def apply_hot_reload(
+        self,
+        *,
+        actor_lr: Optional[float] = None,
+        is_correction_mode: Optional[str] = None,
+        is_correction_threshold: Optional[list] = None,
+    ) -> Dict:
+        """Apply step-boundary hot-reload updates to this policy rank."""
+        applied: Dict = {}
+        if actor_lr is not None:
+            effective_lr = self.trainer.set_actor_lr(actor_lr)
+            applied["actor_lr"] = effective_lr
+        if is_correction_mode is not None or is_correction_threshold is not None:
+            mode, threshold = self.trainer.update_is_correction(
+                is_correction_mode=is_correction_mode,
+                is_correction_threshold=is_correction_threshold,
+            )
+            applied["is_correction_mode"] = mode
+            applied["is_correction_threshold"] = list(threshold) if threshold is not None else None
+        if applied and self.strategy.is_rank_0():
+            logger.info(f"[HotReload][actor] applied on all ranks: {applied}")
+        return applied
+
+    def save_checkpoint(
+        self,
+        tag,
+        client_states=None,
+        metric_value=None,
+        metric_key=None,
+        force_hf_export: bool = False,
+    ):
         args = self.strategy.args
         client_states = client_states or {}
         dcp_root = os.path.join(args.ckpt.path, "_actor")
@@ -1324,16 +1378,21 @@ class PolicyModelActor(BaseModelActor):
             optimizer=self.actor_optim,
             scheduler=self.actor_scheduler,
         )
-        if self.save_hf_ckpt:
+        if self.save_hf_ckpt or force_hf_export:
             save_hf_steps = max(1, int(getattr(args.ckpt, "save_hf_steps", 1) or 1))
             step_num = client_states.get("global_step")
-            should_export_hf = tag.startswith("best") or step_num is None or (int(step_num) % save_hf_steps == 0)
+            should_export_hf = (
+                force_hf_export
+                or tag.startswith("best")
+                or step_num is None
+                or (int(step_num) % save_hf_steps == 0)
+            )
             if should_export_hf:
                 # Versioned HF export mirrors the DCP layout (_actor/<tag>) and gets its own
                 # recency pruning, so save_hf can run every step without unbounded disk growth.
                 hf_root = os.path.join(args.ckpt.path, "_hf")
                 peft_config = getattr(self.actor, "peft_config", None)
-                if getattr(args.ckpt, "async_save_hf", False) and peft_config is None:
+                if (getattr(args.ckpt, "async_save_hf", False) or force_hf_export) and peft_config is None:
                     self.strategy.checkpoint.start_async_hf_export_from_dcp(
                         self.actor,
                         self.tokenizer,

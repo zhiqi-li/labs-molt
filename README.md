@@ -177,6 +177,34 @@ away. The [Quick start](https://nvidia-nemo.github.io/labs-molt/guide/?p=quick-s
 them, and the [RL flags](https://nvidia-nemo.github.io/labs-molt/guide/?p=cli-rl) reference has
 every flag.
 
+#### 🔄 Step-Boundary Live Hot-Reload
+
+Pass `--train.hot_reload_config /path/to/hot_reload.json` to live-tune learning rate, IS clipping,
+rollout oversubscription, checkpointing, or clean graceful stops between RL steps **without
+restarting the vLLM + FSDP cluster** (default unset = completely off). Write updates atomically
+via a temp file + `mv`:
+
+```bash
+cat <<'EOF' > /path/to/hot_reload.json.tmp
+{
+  "actor_lr": 3e-7,
+  "is_correction_mode": "trunc",
+  "is_correction_threshold": 2.0,
+  "vllm_generate_batch_size": 6,
+  "save_steps": 25,
+  "trigger_save_now": true,
+  "save_nonce": "ckpt-pre-decay",
+  "stop_after_step": 200
+}
+EOF
+mv /path/to/hot_reload.json.tmp /path/to/hot_reload.json
+```
+
+The controller polls strictly at step boundaries (never mid-microbatch/backward), deduplicates by
+`(mtime_ns, size, ino)` and `sha256`, rejects unknown/out-of-bounds keys or malformed JSON with a
+warning instead of crashing training, and appends strict-JSON audit receipts to
+`/path/to/hot_reload.json.applied.jsonl`.
+
 ## 📊 How It Compares
 
 The RL ecosystem optimizes for breadth. Molt optimizes for **agentic research velocity at scale**:

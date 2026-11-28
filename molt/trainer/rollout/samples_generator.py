@@ -528,6 +528,22 @@ class SamplesGenerator:
         """Seed completed groups restored from a partial warm-resume batch."""
         self._resumed_samples = list(samples)
 
+    def set_vllm_generate_batch_size(self, batch_size: int) -> int:
+        """Update inflight rollout capacity for subsequent generation cycles.
+
+        Returns the previous effective capacity. Validates that ``batch_size`` is
+        an integer >= ``rollout.batch_size`` so batches remain completable.
+        """
+        groups_per_batch = int(self.args.rollout.batch_size)
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < groups_per_batch:
+            raise ValueError(
+                f"vllm_generate_batch_size must be an int >= rollout.batch_size ({groups_per_batch}), "
+                f"got {batch_size!r}"
+            )
+        old = getattr(self.args.rollout, "vllm_generate_batch_size", None) or groups_per_batch
+        self.args.rollout.vllm_generate_batch_size = batch_size
+        return int(old)
+
     @torch.no_grad()
     def generate_eval_samples(self, **generate_kwargs) -> List[Experience]:
         """Generate evaluation samples for the entire eval dataloader."""
@@ -1164,7 +1180,7 @@ class SamplesGenerator:
         return batch_samples, rollout_metrics, prompts_dispatched, exhausted
 
     @torch.no_grad()
-    def generate_samples(self, **generate_kwargs) -> Tuple[List[Experience], Dict[str, float], int, bool]:
+    def generate_samples(self, *, should_stop=None, **generate_kwargs) -> Tuple[List[Experience], Dict[str, float], int, bool]:
         """Stream one training-sized batch out of a continuously-refilled rollout pool.
 
         Keeps `vllm_generate_batch_size` prompt rollouts in flight at all times and
@@ -1264,7 +1280,11 @@ class SamplesGenerator:
             total=groups_per_batch, initial=min(finished_group_count(), groups_per_batch), desc="Generate samples"
         )
 
+        stopped_early = False
         while finished_group_count() < groups_per_batch:
+            if should_stop is not None and should_stop():
+                stopped_early = True
+                break
             # Refill so the runner pool keeps `inflight_capacity` rollouts in flight (engines stay saturated).
             free_slots = inflight_capacity - len(self._inflight_rollouts)
             if not partial_rollout:  # never more outstanding than this batch still needs: the pool ends empty
@@ -1293,7 +1313,12 @@ class SamplesGenerator:
                 break  # dataloader drained and pool empty — emit whatever finished
 
             # Take the first rollout to finish; the slow ones keep generating in vLLM.
-            ready, self._inflight_rollouts = ray.wait(self._inflight_rollouts, num_returns=1)
+            if should_stop is None:
+                ready, self._inflight_rollouts = ray.wait(self._inflight_rollouts, num_returns=1)
+            else:
+                ready, self._inflight_rollouts = ray.wait(self._inflight_rollouts, num_returns=1, timeout=1.0)
+                if not ready:
+                    continue
             for finished_rollout in ready:
                 if partial_bootstrap:
                     del self._bootstrap_parts[finished_rollout]
@@ -1332,6 +1357,17 @@ class SamplesGenerator:
                             drained=self.prompts_drained,
                         )
         progress.close()
+
+        if stopped_early:
+            for ref in self._inflight_rollouts:
+                try:
+                    ray.cancel(ref, recursive=False)
+                except Exception:
+                    pass
+            self._inflight_rollouts.clear()
+            self._finished_samples.clear()
+            self._round_exhausted = True
+            return [], {}, prompts_dispatched, True
 
         # Observability: per-reason drop counts + (when filtering) the pass rate.
         rollout_metrics = {f"rollout/dropped/{reason}": float(n) for reason, n in drop_counts.items()}
