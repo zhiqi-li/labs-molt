@@ -110,7 +110,13 @@ def install_blockdiag_fa3() -> None:
             q_packed, k_packed, v_packed, cu_q, cu_k, max_q, max_k, softmax_scale=scale, causal=True,
             deterministic=kernels._CP_FLASH_DETERMINISTIC,
         )
+        if not used[0]:
+            used[0] = True
+            print(f"[FA3] block-diagonal varlen attention on FA3: q={tuple(q_packed.shape)} "
+                  f"segments={cu_q.numel() - 1}", flush=True)
         return out[0] if isinstance(out, tuple) else out
+
+    used = [False]
 
     kernels._flash_varlen_with_long_prefix_guard = fa3_varlen
     _BLOCKDIAG_INSTALLED = True
