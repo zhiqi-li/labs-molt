@@ -206,6 +206,7 @@
 | `--vllm.router_balance_rel` | `1.2` | The ratio half of the cache_aware load-balance trigger (router default 1.5; vime 1.2). |
 | `--vllm.mtp_num_speculative_tokens` | `0` | MTP speculative-decoding tokens for rollout (0=off). \>0 enables multi-token prediction in vLLM; the draft is auto-detected from the checkpoint's MTP head (Qwen3.6-MoE). Lossless (target verifies every token). 1 is a good default. |
 | `--vllm.dtype` | `"bfloat16"` | vLLM inference dtype |
+| `--vllm.fp8_routed_experts` |  | Online-quantize ONLY routed MoE expert weights in vLLM to FP8 while keeping shared_expert, attention, GDN linear attention, router/gate, ViT vision tower, embeddings, lm_head, and KV cache in BF16/FP32. Falls back to MOLT_VLLM_FP8_ROUTED_EXPERTS when omitted; pass 'off' to force-disable (default: off). Choices: `off`, `per_block`, `per_channel`, `per_tensor`. |
 | `--vllm.gpu_memory_utilization` | `0.95` | vLLM gpu_memory_utilization |
 | `--vllm.mm_encoder_attn_backend` |  | Optional vLLM vision encoder attention backend, e.g. TORCH_SDPA. |
 | `--vllm.gdn_prefill_backend` |  | Optional vLLM GDN prefill backend for Qwen3-style linear attention layers. Choices: `flashinfer`, `triton`. |
@@ -221,6 +222,7 @@
 | `--vllm.max_num_batched_tokens` |  | vLLM scheduler token budget per iteration (default: vLLM auto, \~2048 with chunked prefill). Set \>= max_model_len so every prefill fits in one chunk and a recurrent-state model (Mamba2/GDN) never hands its state across chunk boundaries. |
 | `--vllm.async_scheduling` / `--no-vllm.async_scheduling` |  | vLLM async scheduling (default: vLLM auto — True for mp/uniproc executors with no spec-decode). |
 | `--vllm.decode_context_parallel_size` | `1` | vLLM decode-context-parallel size; shards KV cache across decode workers for long contexts. |
+| `--vllm.scheduling_policy` | `"fcfs"` | vLLM v1 request scheduling policy (`fcfs` default; `priority` schedules lower-priority-integer requests first and protects them from KV-cache preemption — auto-enabled by --rollout.straggler_priority_boost). |
 
 ## `--rollout.*`
 
@@ -236,6 +238,18 @@
 | `--rollout.min_group_samples` |  | Train a prompt group once this many of its n_samples_per_prompt rollouts are usable; the dropped ones leave the group's baseline (PEAR keeps a group with two verified siblings). Unset: every rollout (complete groups only). A batch of partial groups need not divide across the DP ranks; balance_experiences then drops its trailing remainder (at most DP-1 samples). |
 | `--rollout.top_p` | `1.0` |  |
 | `--rollout.temperature` | `1.0` |  |
+| `--rollout.straggler_priority_boost` | `False` | Boost vLLM scheduling priority for within-group stragglers (rollouts #7/#8 once most of a group finished) and aging partial-rollout groups crossing refits. Auto-enables --vllm.scheduling_policy priority. Strictly zero statistical bias and zero extra staleness. |
+| `--rollout.straggler_boost_completed_frac` | `0.75` | Group completion fraction at which remaining stragglers receive a vLLM priority boost (default 0.75, e.g. 6/8). |
+| `--rollout.staleness_priority_weight` | `15` | vLLM priority boost subtracted per weight refit crossed by an in-flight group (lower = higher urgency). |
+| `--rollout.max_staleness_steps` |  | Optional cap on how many weight refits an in-flight rollout group may cross. Behavior controlled by --rollout.max_staleness_action (default: priority_boost for zero selection bias; `drop` cancels zombie groups). |
+| `--rollout.max_staleness_action` | `"priority_boost"` | Action when a group reaches --rollout.max_staleness_steps: `priority_boost` (zero-bias default, drains via emergency vLLM priority) or `drop` (cancels groups strictly exceeding max_staleness_steps). |
+| `--rollout.lpt_scheduling_enable` | `False` | Longest-Processing-Time-First prompt window ordering using online hierarchical task/profile duration EMAs. Reorders only within lookahead windows (exact multiset preservation -\> zero selection bias). |
+| `--rollout.lpt_window_size` |  | Prompt lookahead window size for --rollout.lpt_scheduling_enable (default: max(2\*batch_size, vllm_generate_batch_size)). |
+| `--rollout.lpt_ema_alpha` | `0.3` | EMA smoothing factor in (0, 1] for LPT task/profile duration estimation. |
+| `--rollout.partial_group_enable` | `False` | Deferred Straggler Carryover: emit a group's fastest K rollouts immediately once K finish and carry over remaining stragglers to later steps (never drop). Pair with --rollout.partial_group_baseline prompt_ema (default) for strictly zero-bias F_{t-1} baselines on revisited prompts. |
+| `--rollout.group_early_emit_min` |  | Minimum completed rollouts K before early emission under --rollout.partial_group_enable (default: max(2, n_samples_per_prompt - 2)). |
+| `--rollout.partial_group_baseline` | `"prompt_ema"` | Baseline mode for --rollout.partial_group_enable: `prompt_ema` (strictly unbiased F_{t-1} EMA updated only after all N rollouts finish; cold prompts fall back to whole-group) or `group_mean`. |
+| `--rollout.partial_group_ema_alpha` | `0.3` | EMA smoothing factor in (0, 1] for --rollout.partial_group_baseline prompt_ema. |
 
 ## `--eval.*`
 

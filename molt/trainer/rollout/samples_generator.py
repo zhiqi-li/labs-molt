@@ -894,6 +894,7 @@ class SamplesGenerator:
         partial_group_enable: bool,
         early_emit_min: Optional[int],
         partial_group_baseline: str,
+        should_stop=None,
         **generate_kwargs,
     ) -> Tuple[List[Experience], Dict[str, float], int, bool]:
         """Per-rollout streaming generator eliminating the blocking `_gather_group` barrier."""
@@ -925,7 +926,11 @@ class SamplesGenerator:
         )
         progress = tqdm(total=progress_total, initial=progress_init, desc="Generate samples")
 
+        stopped_early = False
         while not ready_enough():
+            if should_stop is not None and should_stop():
+                stopped_early = True
+                break
             cur_ver = self._get_policy_version()
             if cur_ver != self._last_seen_policy_version:
                 self._last_seen_policy_version = cur_ver
@@ -970,7 +975,12 @@ class SamplesGenerator:
             if not pending_all:
                 break
 
-            ready_refs, _ = ray.wait(pending_all, num_returns=1)
+            if should_stop is None:
+                ready_refs, _ = ray.wait(pending_all, num_returns=1)
+            else:
+                ready_refs, _ = ray.wait(pending_all, num_returns=1, timeout=1.0)
+                if not ready_refs:
+                    continue
             now = time.monotonic()
             cur_ver = self._get_policy_version()
             for ref in ready_refs:
@@ -1124,6 +1134,18 @@ class SamplesGenerator:
 
         progress.close()
 
+        if stopped_early:
+            for ref in list(self._ref_to_group.keys()):
+                try:
+                    ray.cancel(ref, recursive=False)
+                except Exception:
+                    pass
+            self._ref_to_group.clear()
+            self._active_groups.clear()
+            self._finished_samples.clear()
+            self._round_exhausted = True
+            return [], {}, prompts_dispatched, True
+
         # Select exactly `groups_per_batch` groups (or `target_rollouts` unique rollouts in deferred mode).
         batch_samples: List[Experience] = []
         leftover_samples: List[Experience] = []
@@ -1265,6 +1287,7 @@ class SamplesGenerator:
                 partial_group_enable=partial_group_enable,
                 early_emit_min=early_emit_min,
                 partial_group_baseline=partial_group_baseline,
+                should_stop=should_stop,
                 **generate_kwargs,
             )
 
