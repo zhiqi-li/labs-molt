@@ -1380,23 +1380,49 @@ def _fla_rms_norm_gated_forward(self, hidden_states: torch.Tensor, gate: torch.T
 
 
 def _make_sac_attn_full_ac(ac_mod):
-    """Bulletproof attention-saving AC (MOLT_SAC_SAVE_ATTN=1) compatible with FSDP2 + PyTorch 2.14.
+    """Submodule-level SDPA-only Selective AC (MOLT_SAC_SAVE_ATTN=1), 100% FSDP2-safe.
 
-    Instead of TorchDispatch SAC (which hits FSDP2 profiler._record_function_enter_new mismatches),
-    full-attention decoder layers checkpoint ONLY ``layer.mlp`` (0% Attention recompute, ~70% layer
-    VRAM saved), while GatedDeltaNet / non-self_attn layers use AutoModel's normal full-layer AC.
+    Wrapping the *entire* decoder layer in TorchDispatch SAC breaks under PyTorch 2.14 + FSDP2
+    (``FSDP::pre_forward`` calls ``profiler._record_function_enter_new`` asymmetrically inside GDN
+    ``_fp32_params``). Instead, on each full-attention layer (which has NO inner FSDP hooks):
+      - ``layer.self_attn`` gets SAC saving ONLY the SDPA/FA2 kernel outputs (~0.8-1.0 GiB/layer,
+        recomputing cheap Q/K/V/O projections/norms/RoPE!) -> 0% quadratic O(S^2) attn recompute!
+      - ``layer.mlp`` gets normal checkpoint_wrapper (0 saved SwiGLU intermediates).
+    GDN layers (which have no softmax attention) use AutoModel's standard full-layer AC.
     """
+    import functools
+
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl, checkpoint_wrapper
+    from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
+
+    from molt.models.b200_attn import attention_save_ops
 
     orig_apply = ac_mod.apply_full_layer_checkpointing_to_layers
+    save_ops: set = set()
+
+    def policy(ctx, func, *args, **kwargs):
+        return CheckpointPolicy.MUST_SAVE if func in save_ops else CheckpointPolicy.PREFER_RECOMPUTE
+
+    def contexts():
+        f1, r1 = ac_mod.sdpa_backend_snapshot_context_fn()
+        f2, r2 = create_selective_checkpoint_contexts(policy)
+        return _nested_ctx(f1, f2), _nested_ctx(r1, r2)
 
     def apply(model, layers):
+        save_ops.update(attention_save_ops())
+        attn_ctx_fn = functools.partial(ac_mod.transformer_engine_attention_backend_snapshot_context_fn, contexts)
         full_ac_layers = []
         n_attn_saved = 0
         for layer in layers:
             if "Vision" in type(layer).__name__:
                 continue
             if getattr(layer, "self_attn", None) is not None and getattr(layer, "mlp", None) is not None:
+                layer.self_attn = checkpoint_wrapper(
+                    layer.self_attn,
+                    checkpoint_impl=CheckpointImpl.NO_REENTRANT,
+                    context_fn=attn_ctx_fn,
+                    preserve_rng_state=False,
+                )
                 layer.mlp = checkpoint_wrapper(
                     layer.mlp, checkpoint_impl=CheckpointImpl.NO_REENTRANT, preserve_rng_state=False
                 )
@@ -1405,7 +1431,7 @@ def _make_sac_attn_full_ac(ac_mod):
                 full_ac_layers.append(layer)
         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
             print(
-                f"[SAC] {n_attn_saved} full-attn layers save attention (MLP-only AC) + "
+                f"[SAC] {n_attn_saved} full-attn layers SDPA-only SAC (~1GiB/L) + "
                 f"{len(full_ac_layers)} GDN layers full AC",
                 flush=True,
             )
