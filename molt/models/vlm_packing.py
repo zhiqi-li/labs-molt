@@ -24,8 +24,11 @@ block-diagonal varlen CP for both softmax attention and FLA GatedDeltaNet.
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 import torch
 import torch.nn.functional as F
@@ -154,6 +157,23 @@ def pack_vlm_batch_for_cp(
 
         n_img = int((doc_ids == image_token_id).sum().item()) if image_token_id is not None else 0
         n_vid = int((doc_ids == video_token_id).sum().item()) if video_token_id is not None else 0
+        rope_doc_ids = doc_ids
+        if n_img > 0 and image_grid_thw is None:
+            logger.warning(
+                "VLM packing: doc %d has %d stray image token(s) with no image_grid_thw "
+                "(likely sampled placeholder token); treating as text for mRoPE.",
+                b_idx, n_img,
+            )
+            rope_doc_ids = rope_doc_ids.masked_fill(rope_doc_ids == image_token_id, pad_token_id)
+            n_img = 0
+        if n_vid > 0 and video_grid_thw is None:
+            logger.warning(
+                "VLM packing: doc %d has %d stray video token(s) with no video_grid_thw "
+                "(likely sampled placeholder token); treating as text for mRoPE.",
+                b_idx, n_vid,
+            )
+            rope_doc_ids = rope_doc_ids.masked_fill(rope_doc_ids == video_token_id, pad_token_id)
+            n_vid = 0
         doc_img_grid, img_cursor = _slice_grid_rows_for_doc(image_grid_thw, img_cursor, n_img, merge_area, "image")
         doc_vid_grid, vid_cursor = _slice_grid_rows_for_doc(video_grid_thw, vid_cursor, n_vid, merge_area, "video")
 
@@ -165,12 +185,12 @@ def pack_vlm_batch_for_cp(
         if accepts_mm_type:
             mm_types = torch.zeros((1, doc_len), dtype=torch.long, device=device)
             if image_token_id is not None and n_img > 0:
-                mm_types = mm_types.masked_fill(doc_ids.unsqueeze(0) == image_token_id, 1)
+                mm_types = mm_types.masked_fill(rope_doc_ids.unsqueeze(0) == image_token_id, 1)
             if video_token_id is not None and n_vid > 0:
-                mm_types = mm_types.masked_fill(doc_ids.unsqueeze(0) == video_token_id, 2)
+                mm_types = mm_types.masked_fill(rope_doc_ids.unsqueeze(0) == video_token_id, 2)
             rope_kwargs["mm_token_type_ids"] = mm_types
 
-        doc_pos, _ = get_rope_index(doc_ids.unsqueeze(0), **rope_kwargs)
+        doc_pos, _ = get_rope_index(rope_doc_ids.unsqueeze(0), **rope_kwargs)
         pos_chunks.append(doc_pos)
 
     if image_grid_thw is not None and img_cursor != image_grid_thw.shape[0]:
