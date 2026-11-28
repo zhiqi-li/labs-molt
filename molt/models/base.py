@@ -534,17 +534,22 @@ class BaseModel(nn.Module):
 
         _orig_apply_full_ac = None
         _true_apply_full_ac = None
+        _true_moe_apply_ac = None
         _ac_mod = None
         _moe_par_mod = None
         _orig_moe_apply_ac = None
         if os.environ.get("MOLT_SAC_SAVE_ATTN", "0") == "1":
             import nemo_automodel.components.distributed.activation_checkpointing as _ac_mod
             import nemo_automodel.components.distributed.parallelizer as _par_mod
+            import nemo_automodel.components.moe.parallelizer as _moe_par_mod
 
             _true_apply_full_ac = _ac_mod.apply_full_layer_checkpointing_to_layers
             _sac_apply = _make_sac_attn_full_ac(_ac_mod)
             _ac_mod.apply_full_layer_checkpointing_to_layers = _sac_apply
             _par_mod.apply_full_layer_checkpointing_to_layers = _sac_apply
+
+            _true_moe_apply_ac = _moe_par_mod.apply_ac
+            _moe_par_mod.apply_ac = _make_sac_attn_moe_ac(_ac_mod, _true_moe_apply_ac)
         if _partial_ac:
             import nemo_automodel.components.distributed.activation_checkpointing as _ac_mod
             import nemo_automodel.components.distributed.parallelizer as _par_mod
@@ -640,8 +645,9 @@ class BaseModel(nn.Module):
                 _ac_mod.apply_full_layer_checkpointing_to_layers = _restore_full_ac
                 import nemo_automodel.components.distributed.parallelizer as _par_mod
                 _par_mod.apply_full_layer_checkpointing_to_layers = _restore_full_ac
-            if _moe_par_mod is not None:
-                _moe_par_mod.apply_ac = _orig_moe_apply_ac
+            _restore_moe_ac = _true_moe_apply_ac or _orig_moe_apply_ac
+            if _moe_par_mod is not None and _restore_moe_ac is not None:
+                _moe_par_mod.apply_ac = _restore_moe_ac
         # An unmatched --*.lora_target_modules leaves every parameter frozen (AutoModel freezes
         # the base before patching); fail instead of training nothing.
         if self.peft_config is not None and not any(p.requires_grad for p in self.model.parameters()):
@@ -1456,6 +1462,66 @@ def _make_sac_attn_full_ac(ac_mod):
         if full_ac_layers:
             return orig_apply(model, full_ac_layers)
         return None
+
+    return apply
+
+
+def _make_sac_attn_moe_ac(ac_mod, orig_moe_apply_ac):
+    """MoE full-attention SDPA-only Selective AC (MOLT_SAC_SAVE_ATTN=1).
+
+    Wraps only full-attention MoE decoder blocks (``layer.self_attn is not None``) with SDPA-only
+    SAC (saving only SDPA kernel outputs ~1 GiB/layer, recomputing Q/K/V/O + MoE FFN), then marks
+    them ``_nemo_disable_activation_checkpointing = True`` so AutoModel's ``apply_ac`` full-ACs
+    all remaining GDN+MoE decoder layers and ViT blocks.
+    """
+    import functools
+
+    from nemo_automodel.shared.model_utils import iter_transformer_and_mtp_blocks
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl, checkpoint_wrapper
+    from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
+
+    from molt.models.b200_attn import attention_save_ops
+
+    save_ops: set = set()
+
+    def policy(ctx, func, *args, **kwargs):
+        return CheckpointPolicy.MUST_SAVE if func in save_ops else CheckpointPolicy.PREFER_RECOMPUTE
+
+    def contexts():
+        f1, r1 = ac_mod.sdpa_backend_snapshot_context_fn()
+        f2, r2 = create_selective_checkpoint_contexts(policy)
+        return _nested_ctx(f1, f2), _nested_ctx(r1, r2)
+
+    def apply(model, *a, **kw):
+        save_ops.update(attention_save_ops())
+        attn_ctx_fn = functools.partial(ac_mod.transformer_engine_attention_backend_snapshot_context_fn, contexts)
+        sac_limit_raw = os.environ.get("MOLT_SAC_NUM_LAYERS", "").strip()
+        sac_limit = int(sac_limit_raw) if sac_limit_raw else None
+        n_sac = 0
+        n_full = 0
+        for parent, name, blk in iter_transformer_and_mtp_blocks(model):
+            if getattr(blk, "_nemo_disable_activation_checkpointing", False):
+                continue
+            if getattr(blk, "self_attn", None) is not None and (sac_limit is None or n_sac < sac_limit):
+                if not isinstance(blk, ac_mod.CheckpointWrapper):
+                    wrapped = checkpoint_wrapper(
+                        blk,
+                        checkpoint_impl=CheckpointImpl.NO_REENTRANT,
+                        context_fn=attn_ctx_fn,
+                        preserve_rng_state=False,
+                    )
+                    parent._modules[name] = wrapped
+                    wrapped._nemo_disable_activation_checkpointing = True
+                n_sac += 1
+            else:
+                n_full += 1
+        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+            print(
+                f"[SAC-MoE] {n_sac} full-attn MoE layers SDPA-only SAC (~1GiB/L) + "
+                f"{n_full} GDN+MoE layers full AC",
+                flush=True,
+            )
+        return orig_moe_apply_ac(model, *a, **kw)
 
     return apply
 
