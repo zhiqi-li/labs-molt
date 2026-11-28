@@ -1183,9 +1183,16 @@ def _make_sac_attn_full_ac(ac_mod):
     import functools
 
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl, checkpoint_wrapper
-    from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
+    from torch.utils.checkpoint import SAC_IGNORED_OPS, CheckpointPolicy, create_selective_checkpoint_contexts
 
     from molt.models.fa3 import attention_save_ops
+
+    # SAC matches ops between forward and recompute by per-op call count; profiler
+    # range markers are emitted a different number of times in the two passes.
+    SAC_IGNORED_OPS.update({
+        torch.ops.profiler._record_function_enter_new.default,
+        torch.ops.profiler._record_function_exit._RecordFunction,
+    })
 
     def policy(ctx, func, *args, **kwargs):
         return CheckpointPolicy.MUST_SAVE if func in save_ops else CheckpointPolicy.PREFER_RECOMPUTE
