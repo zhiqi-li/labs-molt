@@ -235,7 +235,17 @@ class FsdpStrategy:
             getattr(_actor_cfg, "gradient_checkpoint", False) or getattr(_model_cfg, "gradient_checkpoint", False)
         )
         _fsdp_reshard_after_fwd = os.environ.get("MOLT_FSDP_NO_RESHARD_AFTER_FWD", "0") != "1"
+        _prefetch = os.environ.get("MOLT_FSDP_PREFETCH", "")
+        _prefetch_kw = {}
+        if _prefetch:
+            _fwd_depth, _bwd_depth = (int(x) for x in _prefetch.split(":"))
+            _prefetch_kw = dict(
+                enable_fsdp2_prefetch=True,
+                fsdp2_forward_prefetch_depth=_fwd_depth,
+                fsdp2_backward_prefetch_depth=_bwd_depth,
+            )
         self.distributed_config = FSDP2Config(
+            **_prefetch_kw,
             sequence_parallel=self.sequence_parallel,
             mp_policy=mp_policy,
             offload_policy=CPUOffloadPolicy(pin_memory=False) if self.cpu_offload else None,

@@ -76,6 +76,13 @@ def _ray_runtime_env_vars():
         "MOLT_MOE_HYBRIDEP_MAX_TOKENS_PER_RANK",
         "MOLT_BLOCKDIAG_ATTN_BACKEND",
         "MOLT_BLOCKDIAG_KV_EXCHANGE",
+        "MOLT_CP_SDPA_BACKEND",
+        "MOLT_VLM_CP1_PACK",
+        "MOLT_SAC_SAVE_ATTN",
+        "MOLT_FSDP_PREFETCH",
+        "MOLT_SKIP_EMPTY_CACHE",
+        "MOLT_MOE_FUSED_NORMS",
+        "MOLT_TORCH_COMPILE_LAYERS",
         "MOLT_PAUSE_GC_DURING_TRAIN",
         "MOLT_FULL_LAYER_AC",
         "MOLT_CHUNKED_LM_HEAD",
@@ -1293,7 +1300,12 @@ if __name__ == "__main__":
         )
 
     # --- Data ---
-    if args.data.max_images_per_prompt > 0 and args.fsdp.packing_samples and args.fsdp.cp_size <= 1:
+    if (
+        args.data.max_images_per_prompt > 0
+        and args.fsdp.packing_samples
+        and args.fsdp.cp_size <= 1
+        and os.environ.get("MOLT_VLM_CP1_PACK", "0") != "1"
+    ):
         print(
             "[Warning] VLM --fsdp.packing_samples currently requires --fsdp.cp_size > 1 "
             "(block-diagonal CP); disabling packing for this run."
@@ -1356,7 +1368,9 @@ if __name__ == "__main__":
     if args.fsdp.packing_samples:
         assert args.vllm.num_engines > 0 or args.train.rollout_replay_dir, "Only support `--fsdp.packing_samples` with vLLM."
         allowed_attn = {"te", "flash_attention_2", "tilelang"}
-        if args.data.max_images_per_prompt > 0 and args.fsdp.cp_size > 1:
+        if args.data.max_images_per_prompt > 0 and (
+            args.fsdp.cp_size > 1 or os.environ.get("MOLT_VLM_CP1_PACK", "0") == "1"
+        ):
             allowed_attn.add("sdpa")
         if args.fsdp.attn_implementation not in allowed_attn:
             raise ValueError(

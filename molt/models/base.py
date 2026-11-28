@@ -474,7 +474,7 @@ class BaseModel(nn.Module):
             attn_for_from_pretrained = "sdpa"
             backend_kwarg = {"backend": BackendConfig(**backend_cfg)}
             cp_sdpa = os.environ.get("MOLT_CP_SDPA_BACKEND", "")
-            if cp_sdpa and self.cp_size > 1:
+            if cp_sdpa:
                 # AutoModel wraps every forward in sdpa_kernel(sdpa_method) and sets the same
                 # backends globally; under CP it defaults to [FLASH, EFFICIENT], so the backend
                 # set must be widened here as well as prioritised in forward().
@@ -533,9 +533,18 @@ class BaseModel(nn.Module):
                 print(f"[PartialAC] {kind}: checkpointing {kept}/{total} decoder layers", flush=True)
 
         _orig_apply_full_ac = None
+        _true_apply_full_ac = None
         _ac_mod = None
         _moe_par_mod = None
         _orig_moe_apply_ac = None
+        if os.environ.get("MOLT_SAC_SAVE_ATTN", "0") == "1":
+            import nemo_automodel.components.distributed.activation_checkpointing as _ac_mod
+            import nemo_automodel.components.distributed.parallelizer as _par_mod
+
+            _true_apply_full_ac = _ac_mod.apply_full_layer_checkpointing_to_layers
+            _sac_apply = _make_sac_attn_full_ac(_ac_mod)
+            _ac_mod.apply_full_layer_checkpointing_to_layers = _sac_apply
+            _par_mod.apply_full_layer_checkpointing_to_layers = _sac_apply
         if _partial_ac:
             import nemo_automodel.components.distributed.activation_checkpointing as _ac_mod
             import nemo_automodel.components.distributed.parallelizer as _par_mod
@@ -585,10 +594,11 @@ class BaseModel(nn.Module):
         finally:
             if _fsdp_parallelizer_cls is not None and _orig_full_layer_ac is not None:
                 _fsdp_parallelizer_cls._use_full_layer_activation_checkpointing = _orig_full_layer_ac
-            if _ac_mod is not None and _orig_apply_full_ac is not None:
-                _ac_mod.apply_full_layer_checkpointing_to_layers = _orig_apply_full_ac
+            _restore_full_ac = _true_apply_full_ac or _orig_apply_full_ac
+            if _ac_mod is not None and _restore_full_ac is not None:
+                _ac_mod.apply_full_layer_checkpointing_to_layers = _restore_full_ac
                 import nemo_automodel.components.distributed.parallelizer as _par_mod
-                _par_mod.apply_full_layer_checkpointing_to_layers = _orig_apply_full_ac
+                _par_mod.apply_full_layer_checkpointing_to_layers = _restore_full_ac
             if _moe_par_mod is not None:
                 _moe_par_mod.apply_ac = _orig_moe_apply_ac
         # An unmatched --*.lora_target_modules leaves every parameter frozen (AutoModel freezes
@@ -603,6 +613,21 @@ class BaseModel(nn.Module):
         # re-derive from the loaded class so the forward picks the right pack style.
         self._packing_style = "automodel" if is_automodel_custom_model(self.model) else "hf"
         configure_nemo_moe_aux_loss(self.model, moe_aux_loss_coef)
+        if os.environ.get("MOLT_MOE_FUSED_NORMS"):
+            _install_fused_moe_norms(self.model, os.environ["MOLT_MOE_FUSED_NORMS"])
+        if (
+            os.environ.get("MOLT_VLM_CP1_PACK", "0") == "1"
+            and self.cp_size == 1
+            and self.packing_samples
+            and self.is_vlm
+        ):
+            from molt.models.b200_attn import install_cp1_vlm_pack_attn
+
+            n_wrapped = install_cp1_vlm_pack_attn(self.model)
+            if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                print(f"[VLM-CP1-Pack] wrapped {n_wrapped} full-attention modules with per-doc cuDNN SDPA", flush=True)
+        if os.environ.get("MOLT_TORCH_COMPILE_LAYERS", "0") == "1":
+            _compile_decoder_layers(self.model)
         if os.environ.get("MOLT_FP32_RESIDUAL", "0") == "1":
             _install_fp32_residual(self.model)
         if routing_replay:
@@ -696,6 +721,9 @@ class BaseModel(nn.Module):
             return full[:, :seqlen]
         if self.packing_samples:
             # cp1 packing: scatter the packed [1, total] rows back to padded [B, seqlen].
+            packed_len = getattr(self, "_vlm_packed_len", None)
+            if packed_len is not None and t.size(1) > packed_len:
+                t = t[:, :packed_len]
             return unpack_to_padded(t, indices, batch, seqlen)
         return t
 
@@ -779,7 +807,62 @@ class BaseModel(nn.Module):
         cp_batch = None  # built in the packed or padded branch below; None => no CP sharding
         self._cp_sharder = None  # set below under CP; read by _restore_full_sequence / _build_routing_targets
         self._vlm_packed_len = None
-        if self.packing_samples and self.cp_size == 1:
+        cp1_vlm_pack_docs = None
+        if (
+            self.packing_samples
+            and self.cp_size == 1
+            and getattr(self, "is_vlm", False)
+            and os.environ.get("MOLT_VLM_CP1_PACK", "0") == "1"
+            and attention_mask is not None
+        ):
+            from molt.models.vlm_packing import _pad_mrope_positions, pack_vlm_batch_for_cp
+
+            align_env = os.environ.get("MOLT_SEQ_ALIGN", "1")
+            align_mult = 1 if align_env == "0" else (16 if align_env == "1" else int(align_env))
+            pad_id = getattr(getattr(self.model, "config", None), "pad_token_id", None) or 0
+            doc_lens = [int(x) for x in attention_mask.bool().sum(dim=-1).tolist() if int(x) > 0]
+            (
+                packed_ids,
+                rolled_sequences,
+                packed_pos_ids,
+                packed_seq_ids,
+                indices,
+                packed_len,
+            ) = pack_vlm_batch_for_cp(
+                self.model,
+                sequences,
+                attention_mask,
+                mm_inputs,
+                image_token_id=self._image_token_id,
+                video_token_id=self._video_token_id,
+                pad_token_id=pad_id,
+                align_multiple=align_mult,
+            )
+            if self._ep_pad_group is not None and os.environ.get("MOLT_EP_CP_PAD_SYNC", "1") == "1":
+                cur_len = torch.tensor(int(packed_ids.size(1)), device=packed_ids.device, dtype=torch.long)
+                dist.all_reduce(cur_len, op=dist.ReduceOp.MAX, group=self._ep_pad_group)
+                extra_pad = int(cur_len.item()) - int(packed_ids.size(1))
+                if extra_pad > 0:
+                    packed_ids = F.pad(packed_ids, (0, extra_pad), value=pad_id)
+                    rolled_sequences = F.pad(rolled_sequences, (0, extra_pad), value=pad_id)
+                    packed_seq_ids = F.pad(packed_seq_ids, (0, extra_pad), value=0)
+                    packed_pos_ids = _pad_mrope_positions(packed_pos_ids, extra_pad)
+            pad_to_tokens = int(packed_ids.size(1))
+            self._vlm_packed_len = packed_len
+            sequences = packed_ids
+            position_ids = packed_pos_ids
+            forward_attention_mask = None
+            attn_kwargs = {"_packed_seq_ids": packed_seq_ids}
+            clean_mm = {k: v for k, v in mm_inputs.items() if k not in ("mm_token_type_ids", "token_type_ids")}
+            if clean_mm and self._image_token_id is not None:
+                tt = (packed_ids == self._image_token_id).to(torch.int32)
+                if self._video_token_id is not None:
+                    tt[packed_ids == self._video_token_id] = 2
+                key = "mm_token_type_ids" if "image_grid_thw" in clean_mm else "token_type_ids"
+                clean_mm[key] = tt
+            mm_inputs = clean_mm
+            cp1_vlm_pack_docs = doc_lens
+        elif self.packing_samples and self.cp_size == 1:
             # cp1 real-token packing. CP is incompatible with packed sequences: cp>1
             # falls through to the padded branch, where the model-owned sharder
             # flattens the padded [B,S] batch to THD itself (from seq_lens).
@@ -868,7 +951,11 @@ class BaseModel(nn.Module):
                         # -1 = "no captured routing", so RouterReplay keeps the live choice
                         routed_experts = F.pad(routed_experts, (0, pad), value=-1)
 
-            if self.cp_size > 1 and attention_mask is not None and not is_thd_pack:
+            if (
+                attention_mask is not None
+                and not is_thd_pack
+                and (self.cp_size > 1 or (self._ep_pad_group is not None and os.environ.get("MOLT_EP_CP_PAD_SYNC", "1") == "1"))
+            ):
                 cur_seqlen = int(sequences.size(1))
                 if self._ep_pad_group is not None and os.environ.get("MOLT_EP_CP_PAD_SYNC", "1") == "1":
                     ep_max_len = torch.tensor(cur_seqlen, device=sequences.device, dtype=torch.long)
@@ -1035,7 +1122,7 @@ class BaseModel(nn.Module):
             # code keeps it alive until loss.backward() completes.
             cp_context_stack.enter_context(forward_ctx)
             forward_ctx = nullcontext()
-        sdpa_ctx = _cp_sdpa_backend_ctx() if cp_forward else None
+        sdpa_ctx = _cp_sdpa_backend_ctx()
         if sdpa_ctx is not None:
             # Nested inside the CP context, which pins SDPA to [FLASH, EFFICIENT]; the
             # backend flags are process-global, so they must stay set through the
@@ -1044,6 +1131,14 @@ class BaseModel(nn.Module):
                 cp_context_stack.enter_context(sdpa_ctx)
             else:
                 forward_ctx = _nested_ctx(forward_ctx, sdpa_ctx)
+        if cp1_vlm_pack_docs is not None:
+            from molt.models.b200_attn import cp1_vlm_pack_context
+
+            pack_ctx = cp1_vlm_pack_context(cp1_vlm_pack_docs)
+            if cp_context_stack is not None:
+                cp_context_stack.enter_context(pack_ctx)
+            else:
+                forward_ctx = _nested_ctx(forward_ctx, pack_ctx)
 
         # R3: replay the rollout's per-token expert selection so the training router
         # picks the same experts (kills routing drift). Ids sharded to this rank's order.
@@ -1211,3 +1306,84 @@ def _install_fp32_residual(model: nn.Module) -> None:
             f"[Precision] Enabled native fp32 residual stream across {len(layers)} Qwen3.5 layers (sublayer compute={compute_dtype})",
             flush=True,
         )
+
+
+def _install_fused_moe_norms(model: nn.Module, mode: str) -> None:
+    """``MOLT_MOE_FUSED_NORMS``: swap eager fp32 MoE norms for compiled/FLA fused kernels."""
+    from nemo_automodel.components.models.qwen3_5.layers import Qwen3_5FusedRMSNorm, Qwen3_5FusedRMSNormGated
+    from nemo_automodel.components.models.qwen3_next.layers import Qwen3NextRMSNorm
+    from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeRMSNormGated
+
+    if mode == "compiled":
+        gated_cls = Qwen3_5FusedRMSNormGated
+    elif mode == "fla":
+        gated_cls = type("FlaRMSNormGated", (Qwen3_5MoeRMSNormGated,), {"forward": _fla_rms_norm_gated_forward})
+    else:
+        raise ValueError(f"MOLT_MOE_FUSED_NORMS={mode!r}; expected 'compiled' or 'fla'")
+    counts = {"gated": 0, "rms": 0}
+    for module in model.modules():
+        if type(module) is Qwen3_5MoeRMSNormGated:
+            module.__class__ = gated_cls
+            counts["gated"] += 1
+        elif type(module) is Qwen3NextRMSNorm:
+            module.__class__ = Qwen3_5FusedRMSNorm
+            counts["rms"] += 1
+    if not counts["gated"]:
+        raise RuntimeError("MOLT_MOE_FUSED_NORMS: model has no Qwen3_5MoeRMSNormGated module to replace")
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        print(f"[FusedNorms] mode={mode}: {counts['gated']} gated norms, {counts['rms']} RMSNorms", flush=True)
+
+
+def _fla_rms_norm_gated_forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    from fla.modules.fused_norm_gate import rms_norm_gated
+
+    return rms_norm_gated(hidden_states, gate, self.weight, None, activation="swish", eps=self.variance_epsilon)
+
+
+def _make_sac_attn_full_ac(ac_mod):
+    """AutoModel's ``apply_full_layer_checkpointing_to_layers`` saving attention outputs (MOLT_SAC_SAVE_ATTN=1)."""
+    import functools
+
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl, checkpoint_wrapper
+    from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
+
+    from molt.models.b200_attn import attention_save_ops
+
+    save_ops: set = set()
+
+    def policy(ctx, func, *args, **kwargs):
+        return CheckpointPolicy.MUST_SAVE if func in save_ops else CheckpointPolicy.PREFER_RECOMPUTE
+
+    def contexts():
+        f1, r1 = ac_mod.sdpa_backend_snapshot_context_fn()
+        f2, r2 = create_selective_checkpoint_contexts(policy)
+        return _nested_ctx(f1, f2), _nested_ctx(r1, r2)
+
+    def apply(model, layers):
+        save_ops.update(attention_save_ops())
+        context_fn = functools.partial(ac_mod.transformer_engine_attention_backend_snapshot_context_fn, contexts)
+        for index, layer in enumerate(layers):
+            if isinstance(layer, ac_mod.CheckpointWrapper):
+                continue
+            wrapped = checkpoint_wrapper(
+                layer, checkpoint_impl=CheckpointImpl.NO_REENTRANT, context_fn=context_fn, preserve_rng_state=True
+            )
+            if not ac_mod._replace_child_module(model, layer, wrapped):
+                raise RuntimeError(f"Could not replace layer {index} with an activation checkpoint wrapper.")
+            layers[index] = wrapped
+        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+            print(f"[SAC] {len(layers)} layers save attention outputs: {sorted(str(o) for o in save_ops)}", flush=True)
+
+    return apply
+
+
+def _compile_decoder_layers(model: nn.Module) -> None:
+    """``MOLT_TORCH_COMPILE_LAYERS=1``: compile decoder layers (or MLPs) with torch.compile."""
+    from nemo_automodel.shared.model_utils import iter_transformer_and_mtp_blocks
+
+    n = 0
+    for _, _, blk in iter_transformer_and_mtp_blocks(model):
+        blk.compile()
+        n += 1
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        print(f"[Compile] torch.compile applied to {n} decoder blocks", flush=True)
