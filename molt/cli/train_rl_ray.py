@@ -183,6 +183,7 @@ def train(args):
             data_parallel_size=getattr(args.vllm, "data_parallel_size", 1),
             max_logprobs=args.algo.advantage.score_centering_top_k,
             fp8_routed_experts=getattr(args.vllm, "fp8_routed_experts", None),
+            scheduling_policy=getattr(args.vllm, "scheduling_policy", "fcfs"),
         )
 
     # Rollout gateway: serve each engine's OpenAI API + the real vllm-router in front of them.
@@ -923,6 +924,14 @@ if __name__ == "__main__":
         default=1,
         help="vLLM decode-context-parallel size; shards KV cache across decode workers for long contexts.",
     )
+    parser.add_argument(
+        "--vllm.scheduling_policy",
+        type=str,
+        default="fcfs",
+        choices=["fcfs", "priority"],
+        help="vLLM v1 request scheduling policy (`fcfs` default; `priority` schedules lower-priority-integer "
+        "requests first and protects them from KV-cache preemption — auto-enabled by --rollout.straggler_priority_boost).",
+    )
     # -- sampling & rollout batching --
     parser.add_argument("--rollout.batch_size", type=int, default=1024, help="Batch size for make experience")
     parser.add_argument(
@@ -957,6 +966,90 @@ if __name__ == "__main__":
     )
     parser.add_argument("--rollout.top_p", type=float, default=1.0)
     parser.add_argument("--rollout.temperature", type=float, default=1.0)
+    # -- long-tail partial-rollout optimization (zero-selection-bias scheduling & staleness control) --
+    parser.add_argument(
+        "--rollout.straggler_priority_boost",
+        action="store_true",
+        default=False,
+        help="Boost vLLM scheduling priority for within-group stragglers (rollouts #7/#8 once most of a "
+        "group finished) and aging partial-rollout groups crossing refits. Auto-enables --vllm.scheduling_policy "
+        "priority. Strictly zero statistical bias and zero extra staleness.",
+    )
+    parser.add_argument(
+        "--rollout.straggler_boost_completed_frac",
+        type=float,
+        default=0.75,
+        help="Group completion fraction at which remaining stragglers receive a vLLM priority boost (default 0.75, e.g. 6/8).",
+    )
+    parser.add_argument(
+        "--rollout.staleness_priority_weight",
+        type=int,
+        default=15,
+        help="vLLM priority boost subtracted per weight refit crossed by an in-flight group (lower = higher urgency).",
+    )
+    parser.add_argument(
+        "--rollout.max_staleness_steps",
+        type=int,
+        default=None,
+        help="Optional cap on how many weight refits an in-flight rollout group may cross. Behavior controlled by "
+        "--rollout.max_staleness_action (default: priority_boost for zero selection bias; `drop` cancels zombie groups).",
+    )
+    parser.add_argument(
+        "--rollout.max_staleness_action",
+        type=str,
+        default="priority_boost",
+        choices=["priority_boost", "drop"],
+        help="Action when a group reaches --rollout.max_staleness_steps: `priority_boost` (zero-bias default, "
+        "drains via emergency vLLM priority) or `drop` (cancels groups strictly exceeding max_staleness_steps).",
+    )
+    parser.add_argument(
+        "--rollout.lpt_scheduling_enable",
+        action="store_true",
+        default=False,
+        help="Longest-Processing-Time-First prompt window ordering using online hierarchical task/profile duration "
+        "EMAs. Reorders only within lookahead windows (exact multiset preservation -> zero selection bias).",
+    )
+    parser.add_argument(
+        "--rollout.lpt_window_size",
+        type=int,
+        default=None,
+        help="Prompt lookahead window size for --rollout.lpt_scheduling_enable (default: max(2*batch_size, vllm_generate_batch_size)).",
+    )
+    parser.add_argument(
+        "--rollout.lpt_ema_alpha",
+        type=float,
+        default=0.3,
+        help="EMA smoothing factor in (0, 1] for LPT task/profile duration estimation.",
+    )
+    parser.add_argument(
+        "--rollout.partial_group_enable",
+        action="store_true",
+        default=False,
+        help="Deferred Straggler Carryover: emit a group's fastest K rollouts immediately once K finish and "
+        "carry over remaining stragglers to later steps (never drop). Pair with --rollout.partial_group_baseline "
+        "prompt_ema (default) for strictly zero-bias F_{t-1} baselines on revisited prompts.",
+    )
+    parser.add_argument(
+        "--rollout.group_early_emit_min",
+        type=int,
+        default=None,
+        help="Minimum completed rollouts K before early emission under --rollout.partial_group_enable "
+        "(default: max(2, n_samples_per_prompt - 2)).",
+    )
+    parser.add_argument(
+        "--rollout.partial_group_baseline",
+        type=str,
+        default="prompt_ema",
+        choices=["prompt_ema", "group_mean"],
+        help="Baseline mode for --rollout.partial_group_enable: `prompt_ema` (strictly unbiased F_{t-1} EMA "
+        "updated only after all N rollouts finish; cold prompts fall back to whole-group) or `group_mean`.",
+    )
+    parser.add_argument(
+        "--rollout.partial_group_ema_alpha",
+        type=float,
+        default=0.3,
+        help="EMA smoothing factor in (0, 1] for --rollout.partial_group_baseline prompt_ema.",
+    )
 
     # Training (loop hyperparameters; optimizer/scheduler/grad-clip are in the shared block above)
     parser.add_argument("--train.batch_size", type=int, default=128, help="Global training batch size")
@@ -1250,6 +1343,41 @@ if __name__ == "__main__":
             raise ValueError(
                 f"--rollout.min_group_samples must be in [{lowest}, --rollout.n_samples_per_prompt "
                 f"({args.rollout.n_samples_per_prompt})], got {min_group_samples}"
+            )
+
+    # --- Partial-rollout straggler optimization checks ---
+    if args.rollout.straggler_priority_boost or (
+        args.rollout.max_staleness_steps is not None and args.rollout.max_staleness_action == "priority_boost"
+    ):
+        if args.vllm.scheduling_policy != "priority":
+            print(
+                "[partial_rollout_opt] enabling --vllm.scheduling_policy priority for "
+                "straggler / staleness priority boosting."
+            )
+            args.vllm.scheduling_policy = "priority"
+    if not (0.0 < args.rollout.straggler_boost_completed_frac <= 1.0):
+        raise ValueError(
+            f"--rollout.straggler_boost_completed_frac must be in (0, 1], got {args.rollout.straggler_boost_completed_frac}"
+        )
+    if args.rollout.max_staleness_steps is not None and args.rollout.max_staleness_steps < 0:
+        raise ValueError(f"--rollout.max_staleness_steps must be >= 0, got {args.rollout.max_staleness_steps}")
+    if args.rollout.lpt_window_size is not None and args.rollout.lpt_window_size <= 0:
+        raise ValueError(f"--rollout.lpt_window_size must be > 0, got {args.rollout.lpt_window_size}")
+    if not (0.0 < args.rollout.lpt_ema_alpha <= 1.0):
+        raise ValueError(f"--rollout.lpt_ema_alpha must be in (0, 1], got {args.rollout.lpt_ema_alpha}")
+    if not (0.0 < args.rollout.partial_group_ema_alpha <= 1.0):
+        raise ValueError(
+            f"--rollout.partial_group_ema_alpha must be in (0, 1], got {args.rollout.partial_group_ema_alpha}"
+        )
+    if args.rollout.partial_group_enable:
+        if args.rollout.n_samples_per_prompt <= 1:
+            raise ValueError("--rollout.partial_group_enable requires --rollout.n_samples_per_prompt > 1")
+        if args.rollout.group_early_emit_min is not None and not (
+            1 <= args.rollout.group_early_emit_min <= args.rollout.n_samples_per_prompt
+        ):
+            raise ValueError(
+                f"--rollout.group_early_emit_min must be in [1, {args.rollout.n_samples_per_prompt}], "
+                f"got {args.rollout.group_early_emit_min}"
             )
 
     if args.algo.dynamic_filtering_enable:

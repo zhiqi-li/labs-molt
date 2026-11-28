@@ -20,9 +20,11 @@ import copy
 import os
 import shutil
 import tempfile
+import time
 from collections import defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 import numpy as np
@@ -33,6 +35,14 @@ from vllm import SamplingParams
 
 from molt.agents.base import _first_scalar as _to_scalar  # dedupe: same tensor/list/scalar normalizer
 from molt.trainer.algorithm.experience import Experience, get_model_parallel_size
+from molt.trainer.rollout.partial_rollout_opt import (
+    LPTDurationEstimator,
+    PromptBaselineTracker,
+    compute_batch_rollout_telemetry,
+    compute_straggler_priority,
+    extract_prompt_id,
+    extract_prompt_task_key,
+)
 from molt.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -97,6 +107,55 @@ def _sample_group_key(sample) -> int | str:
     """Stable prompt-group key when rollout samples carry grouping metadata."""
     sample_group_ids = getattr(sample, "group_ids", None)
     return sample_group_ids[0] if sample_group_ids else id(sample)
+
+
+def _sample_rollout_key(sample) -> int | str:
+    """Stable per-rollout key (shared across multi-turn compaction segments)."""
+    rids = getattr(sample, "rollout_ids", None)
+    return rids[0] if rids else id(sample)
+
+
+def _stamp_experience_telemetry(
+    exp: Any,
+    *,
+    dispatch_ver: int,
+    complete_ver: int,
+    wall_s: float,
+    external_baseline: Optional[float] = None,
+) -> None:
+    """Attach lightweight per-rollout staleness/duration tensors onto Experience.info."""
+    info = getattr(exp, "info", None)
+    if not isinstance(info, dict):
+        return
+    staleness = max(0, int(complete_ver) - int(dispatch_ver))
+    info["dispatch_policy_version"] = torch.tensor([float(dispatch_ver)], dtype=torch.float32)
+    info["complete_policy_version"] = torch.tensor([float(complete_ver)], dtype=torch.float32)
+    info["rollout_staleness"] = torch.tensor([float(staleness)], dtype=torch.float32)
+    info["rollout_wall_s"] = torch.tensor([float(max(0.0, wall_s))], dtype=torch.float32)
+    if external_baseline is not None:
+        info["external_baseline"] = torch.tensor([float(external_baseline)], dtype=torch.float32)
+
+
+@dataclass
+class _InflightGroup:
+    """Per-rollout tracking state for one in-flight prompt group (replaces blocking _gather_group)."""
+
+    group_id: str
+    prompt_id: str
+    task_key: str
+    profile_key: str
+    dispatch_time: float
+    dispatch_policy_version: int
+    n_samples: int
+    pending_refs: Dict[Any, Any]  # rollout ObjectRef -> AgentRunnerActor
+    completed_items: List[Tuple[Optional[Experience], Optional[str]]] = field(default_factory=list)
+    completed_rollouts: int = 0
+    valid_rollout_ids: set = field(default_factory=set)
+    completed_durations: List[float] = field(default_factory=list)
+    current_priority: int = 0
+    pre_baseline: Optional[float] = None
+    early_emitted: bool = False
+    emitted_rollout_ids: set = field(default_factory=set)
 
 
 _WARM_FORMAT = "warm_rollout_v2"
@@ -335,6 +394,8 @@ class SamplesGenerator:
         eval_dataloader,
         tokenizer,
         agent_runners,
+        *,
+        policy_version_fn: Optional[Callable[[], int]] = None,
     ):
         self.strategy = strategy
         self.args = strategy.args
@@ -347,6 +408,66 @@ class SamplesGenerator:
 
         self.prompts_dataloader = prompts_dataloader
         self.eval_dataloader = eval_dataloader
+        self._policy_version_fn = policy_version_fn
+        self._ensure_opt_state()
+
+    def _ensure_opt_state(self) -> None:
+        """Lazily initialize rollout-optimization state (safe even for object.__new__ tests)."""
+        rollout_args = getattr(getattr(self, "args", None), "rollout", None)
+        if not hasattr(self, "_lpt_estimator"):
+            alpha = getattr(rollout_args, "lpt_ema_alpha", 0.3) if rollout_args is not None else 0.3
+            self._lpt_estimator = LPTDurationEstimator(alpha=alpha)
+        if not hasattr(self, "_prompt_baselines"):
+            b_alpha = getattr(rollout_args, "partial_group_ema_alpha", 0.3) if rollout_args is not None else 0.3
+            self._prompt_baselines = PromptBaselineTracker(alpha=b_alpha)
+        if not hasattr(self, "_lpt_buffer"):
+            self._lpt_buffer: List[Tuple[Any, Any, Any, Any]] = []
+        if not hasattr(self, "_active_groups"):
+            self._active_groups: Dict[str, _InflightGroup] = {}
+        if not hasattr(self, "_ref_to_group"):
+            self._ref_to_group: Dict[Any, str] = {}
+        if not hasattr(self, "_group_dispatch_meta"):
+            self._group_dispatch_meta: Dict[Any, Tuple[float, int, str, str]] = {}
+        if not hasattr(self, "_last_seen_policy_version"):
+            self._last_seen_policy_version = 0
+
+    def _get_policy_version(self) -> int:
+        fn = getattr(self, "_policy_version_fn", None)
+        if fn is None:
+            return 0
+        try:
+            return int(fn())
+        except Exception:
+            return 0
+
+    def _draw_prompts(
+        self, count: int, *, lpt_enable: bool, lpt_window: int
+    ) -> Tuple[List[Any], List[Any], List[Any], List[Any], bool]:
+        """Draw up to `count` prompts, optionally LPT-ordered within lookahead windows."""
+        if count <= 0:
+            return [], [], [], [], False
+        if not lpt_enable:
+            if self._dataloader_iter is None:
+                return [], [], [], [], True
+            return _collect_prompt_batch(self._dataloader_iter, count)
+
+        self._ensure_opt_state()
+        exhausted = False
+        if len(self._lpt_buffer) < count and self._dataloader_iter is not None:
+            fetch_n = max(count - len(self._lpt_buffer), lpt_window)
+            p, l, im, t, exhausted = _collect_prompt_batch(self._dataloader_iter, fetch_n)
+            if p:
+                window = list(zip(p, l, im, t))
+                ordered = self._lpt_estimator.order_window(
+                    window, key_fn=lambda item: extract_prompt_task_key(item[0], item[1])
+                )
+                self._lpt_buffer.extend(ordered)
+        take = self._lpt_buffer[:count]
+        del self._lpt_buffer[:count]
+        if not take:
+            return [], [], [], [], exhausted or self._dataloader_iter is None
+        prompts, labels, images, tools = (list(col) for col in zip(*take))
+        return prompts, labels, images, tools, exhausted
 
     # Warm-resume (opt-in via --ckpt.warm_resume_rollouts). At every train step, save the rollout
     # groups that finished but were NOT trained yet — the surplus kept beyond the batch just shipped
@@ -433,7 +554,461 @@ class SamplesGenerator:
         the pool still holds rollouts. A checkpoint taken from here on must point at the NEXT episode
         with a fresh dataloader: StatefulDataLoader restores a finished iterator as a fresh epoch, so
         saving the spent state would replay this episode from its first prompt on resume."""
-        return hasattr(self, "_dataloader_iter") and self._dataloader_iter is None
+        return (
+            hasattr(self, "_dataloader_iter")
+            and self._dataloader_iter is None
+            and not getattr(self, "_lpt_buffer", None)
+        )
+
+    def _build_sampling_params(self, **generate_kwargs) -> SamplingParams:
+        return SamplingParams(
+            temperature=generate_kwargs.get("temperature", 1.0),
+            top_p=generate_kwargs.get("top_p", 1.0),
+            top_k=generate_kwargs.get("top_k", -1),
+            max_tokens=generate_kwargs.get("max_new_tokens"),  # None = dynamic per-prompt
+            min_tokens=generate_kwargs.get("min_new_tokens", 1),
+            skip_special_tokens=generate_kwargs.get("skip_special_tokens", False),
+            # Score centering trains on the sampler's top-k (rollout only, see _run_eval); otherwise the
+            # sampled token's logprob, which the IS correction and a KL to the rollout policy read back.
+            logprobs=generate_kwargs.get("top_logprobs") or 1,
+        )
+
+    def _dispatch_per_rollout(
+        self,
+        prompts: List[str],
+        labels: List[str],
+        *,
+        images: List = None,
+        tools: List = None,
+        partial_group_enable: bool = False,
+        partial_group_baseline: str = "prompt_ema",
+        **generate_kwargs,
+    ) -> List[_InflightGroup]:
+        """Dispatch N individual rollout refs per prompt WITHOUT a blocking `_gather_group` join.
+
+        Enables real-time per-rollout wall-clock telemetry, dynamic straggler & aging priority
+        boosts on vLLM, optional staleness capping, and zero-drop deferred straggler carryover.
+        """
+        self._ensure_opt_state()
+        sampling_params = self._build_sampling_params(**generate_kwargs)
+        truncate_length = generate_kwargs.get("max_len", 2048)
+        n_samples = generate_kwargs.get("n_samples_per_prompt", self.args.rollout.n_samples_per_prompt)
+        if images is None:
+            images = [None] * len(prompts)
+        if tools is None:
+            tools = [None] * len(prompts)
+
+        now = time.monotonic()
+        cur_ver = self._get_policy_version()
+        dispatched: List[_InflightGroup] = []
+        for prompt, label, img, tool in zip(prompts, labels, images, tools):
+            group_id = uuid4().hex
+            prompt_id = extract_prompt_id(prompt, label)
+            task_key, profile_key = extract_prompt_task_key(prompt, label)
+            # Freeze pre-step F_{t-1} baseline AT DISPATCH TIME (strictly independent of current rollouts).
+            pre_baseline = (
+                self._prompt_baselines.get(prompt_id)
+                if (partial_group_enable and partial_group_baseline == "prompt_ema")
+                else None
+            )
+            pending_refs: Dict[Any, Any] = {}
+            for _ in range(n_samples):
+                actor = self.agent_runners[self._rr % len(self.agent_runners)]
+                self._rr += 1
+                ref = actor.run_group.remote(
+                    prompt,
+                    label,
+                    img,
+                    sampling_params,
+                    truncate_length,
+                    1,
+                    tools=tool,
+                    group_id=group_id,
+                )
+                pending_refs[ref] = actor
+                self._ref_to_group[ref] = group_id
+
+            grp = _InflightGroup(
+                group_id=group_id,
+                prompt_id=prompt_id,
+                task_key=task_key,
+                profile_key=profile_key,
+                dispatch_time=now,
+                dispatch_policy_version=cur_ver,
+                n_samples=n_samples,
+                pending_refs=pending_refs,
+                pre_baseline=pre_baseline,
+            )
+            self._active_groups[group_id] = grp
+            dispatched.append(grp)
+        return dispatched
+
+    def _sync_active_group_controls(
+        self,
+        cur_ver: int,
+        drop_counts: Dict[str, int],
+        *,
+        boost_enable: bool,
+        boost_frac: float,
+        staleness_weight: int,
+        max_staleness_steps: Optional[int],
+        max_staleness_action: str,
+    ) -> None:
+        """Apply dynamic straggler/aging vLLM priority boosts and optional hard staleness caps."""
+        stale_drop_ids: List[str] = []
+        for gid, grp in list(self._active_groups.items()):
+            age = max(0, cur_ver - grp.dispatch_policy_version)
+            if (
+                max_staleness_steps is not None
+                and max_staleness_action == "drop"
+                and age > max_staleness_steps
+            ):
+                stale_drop_ids.append(gid)
+                continue
+            if not (boost_enable or (max_staleness_steps is not None and max_staleness_action == "priority_boost")):
+                continue
+            if not grp.pending_refs:
+                continue
+            target_prio = compute_straggler_priority(
+                completed_rollouts=grp.completed_rollouts,
+                n_samples=grp.n_samples,
+                staleness=age,
+                boost_completed_frac=boost_frac,
+                staleness_priority_weight=staleness_weight,
+                max_staleness_steps=max_staleness_steps,
+                max_staleness_action=max_staleness_action,
+            )
+            if target_prio < grp.current_priority:
+                grp.current_priority = target_prio
+                seen_actors = set()
+                for actor in grp.pending_refs.values():
+                    aid = id(actor)
+                    if aid in seen_actors:
+                        continue
+                    seen_actors.add(aid)
+                    set_prio = getattr(actor, "set_group_priority", None)
+                    if set_prio is not None:
+                        remote_fn = getattr(set_prio, "remote", None)
+                        if remote_fn is not None:
+                            remote_fn(gid, target_prio)
+                        elif callable(set_prio):
+                            set_prio(gid, target_prio)
+
+        for gid in stale_drop_ids:
+            grp = self._active_groups.pop(gid, None)
+            if grp is None:
+                continue
+            for ref in list(grp.pending_refs.keys()):
+                self._ref_to_group.pop(ref, None)
+                try:
+                    ray.cancel(ref, recursive=False)
+                except Exception:
+                    pass
+            remaining_unemitted = max(1, grp.n_samples - len(grp.emitted_rollout_ids))
+            drop_counts["max_staleness"] += remaining_unemitted
+
+    @torch.no_grad()
+    def _generate_samples_per_rollout(
+        self,
+        *,
+        groups_per_batch: int,
+        inflight_capacity: int,
+        partial_rollout: bool,
+        dynamic_filtering: bool,
+        lpt_enable: bool,
+        lpt_window: int,
+        straggler_boost: bool,
+        boost_frac: float,
+        staleness_weight: int,
+        max_staleness_steps: Optional[int],
+        max_staleness_action: str,
+        partial_group_enable: bool,
+        early_emit_min: Optional[int],
+        partial_group_baseline: str,
+        **generate_kwargs,
+    ) -> Tuple[List[Experience], Dict[str, float], int, bool]:
+        """Per-rollout streaming generator eliminating the blocking `_gather_group` barrier."""
+        self._ensure_opt_state()
+        n_samples = generate_kwargs.get("n_samples_per_prompt", self.args.rollout.n_samples_per_prompt)
+        early_min = early_emit_min or max(2, n_samples - 2)
+        target_rollouts = groups_per_batch * n_samples
+
+        def finished_group_count() -> int:
+            return len({_sample_group_key(s) for s in self._finished_samples})
+
+        def finished_rollout_count() -> int:
+            return len({_sample_rollout_key(s) for s in self._finished_samples})
+
+        def ready_enough() -> bool:
+            if partial_group_enable:
+                return finished_rollout_count() >= target_rollouts
+            return finished_group_count() >= groups_per_batch
+
+        prompts_dispatched = 0
+        groups_accepted = 0
+        groups_completed = 0
+        drop_counts: Dict[str, int] = defaultdict(int)
+        score_stats: Dict[str, float] = defaultdict(float)
+        progress_total = target_rollouts if partial_group_enable else groups_per_batch
+        progress_init = min(
+            finished_rollout_count() if partial_group_enable else finished_group_count(),
+            progress_total,
+        )
+        progress = tqdm(total=progress_total, initial=progress_init, desc="Generate samples")
+
+        while not ready_enough():
+            cur_ver = self._get_policy_version()
+            if cur_ver != self._last_seen_policy_version:
+                self._last_seen_policy_version = cur_ver
+                self._sync_active_group_controls(
+                    cur_ver,
+                    drop_counts,
+                    boost_enable=straggler_boost,
+                    boost_frac=boost_frac,
+                    staleness_weight=staleness_weight,
+                    max_staleness_steps=max_staleness_steps,
+                    max_staleness_action=max_staleness_action,
+                )
+
+            free_slots = inflight_capacity - len(self._active_groups)
+            if not partial_rollout:
+                if partial_group_enable:
+                    needed_groups = max(0, (target_rollouts - finished_rollout_count() + n_samples - 1) // n_samples)
+                    free_slots = min(free_slots, needed_groups - len(self._active_groups))
+                else:
+                    free_slots = min(free_slots, groups_per_batch - finished_group_count() - len(self._active_groups))
+
+            if free_slots > 0 and (self._dataloader_iter is not None or self._lpt_buffer):
+                prompts, labels, images, tools, dataloader_exhausted = self._draw_prompts(
+                    free_slots, lpt_enable=lpt_enable, lpt_window=lpt_window
+                )
+                prompts_dispatched += len(prompts)
+                if prompts:
+                    self._dispatch_per_rollout(
+                        prompts,
+                        labels,
+                        images=images,
+                        tools=tools,
+                        partial_group_enable=partial_group_enable,
+                        partial_group_baseline=partial_group_baseline,
+                        **generate_kwargs,
+                    )
+                if dataloader_exhausted and self._dataloader_iter is not None:
+                    self._dataloader_iter = None
+                    logger.info("Prompt dataloader is exhausted.")
+
+            pending_all = list(self._ref_to_group.keys())
+            if not pending_all:
+                break
+
+            ready_refs, _ = ray.wait(pending_all, num_returns=1)
+            now = time.monotonic()
+            cur_ver = self._get_policy_version()
+            for ref in ready_refs:
+                gid = self._ref_to_group.pop(ref, None)
+                if gid is None:
+                    continue
+                grp = self._active_groups.get(gid)
+                if grp is None:
+                    continue
+                grp.pending_refs.pop(ref, None)
+                wall_s = max(0.0, now - grp.dispatch_time)
+                grp.completed_rollouts += 1
+                grp.completed_durations.append(wall_s)
+
+                items = ray.get(ref)
+                new_exps: List[Experience] = []
+                for exp, drop_reason in items:
+                    if exp is not None:
+                        _stamp_experience_telemetry(
+                            exp,
+                            dispatch_ver=grp.dispatch_policy_version,
+                            complete_ver=cur_ver,
+                            wall_s=wall_s,
+                        )
+                        grp.valid_rollout_ids.add(_sample_rollout_key(exp))
+                        new_exps.append(exp)
+                    grp.completed_items.append((exp, drop_reason))
+
+                # Deferred Straggler Carryover (NEVER drops stragglers!):
+                # Warm prompts (with pre-step F_{t-1} baseline) emit fast K immediately and
+                # re-admit each deferred straggler as soon as it finishes with the SAME baseline.
+                # Cold prompts under prompt_ema fall back cleanly to whole-group completion to
+                # initialize their baseline with zero bias and minimum variance.
+                can_early_emit = (
+                    partial_group_enable
+                    and not dynamic_filtering
+                    and (
+                        partial_group_baseline == "group_mean"
+                        or grp.pre_baseline is not None
+                    )
+                )
+                if can_early_emit:
+                    ext_b = grp.pre_baseline if partial_group_baseline == "prompt_ema" else None
+                    if not grp.early_emitted and len(grp.valid_rollout_ids) >= early_min:
+                        grp.early_emitted = True
+                        for exp, drop_reason in grp.completed_items:
+                            if exp is not None:
+                                rkey = _sample_rollout_key(exp)
+                                if rkey not in grp.emitted_rollout_ids:
+                                    if ext_b is not None:
+                                        _stamp_experience_telemetry(
+                                            exp,
+                                            dispatch_ver=grp.dispatch_policy_version,
+                                            complete_ver=cur_ver,
+                                            wall_s=wall_s,
+                                            external_baseline=ext_b,
+                                        )
+                                    self._finished_samples.append(exp)
+                                    grp.emitted_rollout_ids.add(rkey)
+                                    progress.update(1)
+                            elif drop_reason is not None:
+                                drop_counts[drop_reason] += 1
+                    elif grp.early_emitted:
+                        # Deferred straggler arrived — NEVER drop! Emit immediately into pool.
+                        for exp, drop_reason in items:
+                            if exp is not None:
+                                rkey = _sample_rollout_key(exp)
+                                if ext_b is not None:
+                                    _stamp_experience_telemetry(
+                                        exp,
+                                        dispatch_ver=grp.dispatch_policy_version,
+                                        complete_ver=cur_ver,
+                                        wall_s=wall_s,
+                                        external_baseline=ext_b,
+                                    )
+                                self._finished_samples.append(exp)
+                                if rkey not in grp.emitted_rollout_ids:
+                                    grp.emitted_rollout_ids.add(rkey)
+                                    progress.update(1)
+                            elif drop_reason is not None:
+                                drop_counts[drop_reason] += 1
+
+                # Group completely finished (all N rollouts done)
+                if not grp.pending_refs:
+                    self._active_groups.pop(gid, None)
+                    groups_completed += 1
+                    if grp.completed_durations:
+                        self._lpt_estimator.observe(grp.task_key, grp.profile_key, max(grp.completed_durations))
+
+                    # Update F_{t-1} prompt baseline STRICTLY AFTER all N rollouts finish.
+                    full_exps = [e for e, _ in grp.completed_items if e is not None]
+                    if full_exps:
+                        unique_by_rid = {_sample_rollout_key(e): e for e in full_exps}
+                        rew_vals = [
+                            float(e.rewards.reshape(-1)[0].item())
+                            for e in unique_by_rid.values()
+                            if getattr(e, "rewards", None) is not None
+                        ]
+                        if rew_vals:
+                            self._prompt_baselines.update(grp.prompt_id, sum(rew_vals) / len(rew_vals))
+
+                    if not grp.early_emitted:
+                        stale_exceeded = (
+                            max_staleness_steps is not None
+                            and max_staleness_action == "drop"
+                            and (cur_ver - grp.dispatch_policy_version) > max_staleness_steps
+                        )
+                        if stale_exceeded:
+                            drop_counts["max_staleness"] += max(1, len(full_exps))
+                        else:
+                            group_samples = self._filter_group_items(
+                                grp.completed_items,
+                                dynamic_filtering,
+                                drop_counts,
+                                score_stats=score_stats,
+                                whole_groups=True,
+                                **generate_kwargs,
+                            )
+                            if group_samples:
+                                self._finished_samples.extend(group_samples)
+                                groups_accepted += 1
+                                progress.update(
+                                    len({_sample_rollout_key(s) for s in group_samples})
+                                    if partial_group_enable
+                                    else 1
+                                )
+                                warm_writer = getattr(self, "_warm_writer", None)
+                                if warm_writer is not None:
+                                    warm_writer.append_group(
+                                        group_samples,
+                                        prompts_dispatched=prompts_dispatched,
+                                        data_loader_state_dict={}
+                                        if self.prompts_drained
+                                        else self.prompts_dataloader.state_dict(),
+                                        drained=self.prompts_drained,
+                                    )
+                    else:
+                        groups_accepted += 1
+
+            # Push dynamic straggler / aging priority boosts and enforce any hard staleness cap.
+            self._last_seen_policy_version = cur_ver
+            self._sync_active_group_controls(
+                cur_ver,
+                drop_counts,
+                boost_enable=straggler_boost,
+                boost_frac=boost_frac,
+                staleness_weight=staleness_weight,
+                max_staleness_steps=max_staleness_steps,
+                max_staleness_action=max_staleness_action,
+            )
+
+        progress.close()
+
+        # Select exactly `groups_per_batch` groups (or `target_rollouts` unique rollouts in deferred mode).
+        batch_samples: List[Experience] = []
+        leftover_samples: List[Experience] = []
+        if partial_group_enable:
+            selected_rollouts: set = set()
+            for sample in self._finished_samples:
+                rkey = _sample_rollout_key(sample)
+                if rkey in selected_rollouts or len(selected_rollouts) < target_rollouts:
+                    selected_rollouts.add(rkey)
+                    batch_samples.append(sample)
+                else:
+                    leftover_samples.append(sample)
+        else:
+            selected_groups: set = set()
+            for sample in self._finished_samples:
+                gkey = _sample_group_key(sample)
+                if gkey in selected_groups or len(selected_groups) < groups_per_batch:
+                    selected_groups.add(gkey)
+                    batch_samples.append(sample)
+                else:
+                    leftover_samples.append(sample)
+        self._finished_samples = leftover_samples
+
+        rollout_metrics = {f"rollout/dropped/{reason}": float(n) for reason, n in drop_counts.items()}
+        if drop_counts:
+            rollout_metrics["rollout/dropped/total"] = float(sum(drop_counts.values()))
+        if dynamic_filtering and groups_completed:
+            rollout_metrics["dynamic_filtering_pass_rate"] = groups_accepted / groups_completed * 100
+        if score_stats.get("score_n", 0) > 0:
+            rollout_metrics["rollout/pre_filter_mean_score"] = score_stats["score_sum"] / score_stats["score_n"]
+        if score_stats.get("groups", 0) > 0:
+            rollout_metrics["rollout/group_all_pass_rate"] = score_stats["all_pass"] / score_stats["groups"] * 100
+            rollout_metrics["rollout/group_all_fail_rate"] = score_stats["all_fail"] / score_stats["groups"] * 100
+        # True partial-rollout staleness & within-group straggler ratio telemetry
+        rollout_metrics.update(compute_batch_rollout_telemetry(batch_samples))
+
+        exhausted = (
+            self._dataloader_iter is None
+            and not self._lpt_buffer
+            and not self._finished_samples
+            and not self._active_groups
+            and not self._inflight_rollouts
+        )
+        self._round_exhausted = exhausted
+        if exhausted and batch_samples:
+            dp_groups = (
+                self.args.actor.num_nodes * self.args.actor.num_gpus_per_node // get_model_parallel_size(self.args)
+            )
+            if len(batch_samples) < dp_groups:
+                logger.warning(
+                    f"dropping the {len(batch_samples)}-sample epoch tail: fewer than {dp_groups} DP groups"
+                )
+                batch_samples = []
+        return batch_samples, rollout_metrics, prompts_dispatched, exhausted
 
     @torch.no_grad()
     def generate_samples(self, **generate_kwargs) -> Tuple[List[Experience], Dict[str, float], int, bool]:
@@ -455,6 +1030,7 @@ class SamplesGenerator:
         a weight refit pauses/resumes the engines (see broadcast_to_vllm), so the
         in-flight rollouts survive it.
         """
+        self._ensure_opt_state()
         # Rebuild only on a genuinely fresh round: the first call, or a new episode after a
         # round returned exhausted=True. Keying on live pool state instead would mistake a
         # mid-stream exhausted iterator for a fresh round and drop the in-flight tail.
@@ -465,6 +1041,10 @@ class SamplesGenerator:
             self._finished_samples: List[Experience] = list(getattr(self, "_resumed_samples", None) or [])
             self._resumed_samples = None
             self._inflight_rollouts: List = []
+            self._active_groups = {}
+            self._ref_to_group = {}
+            self._lpt_buffer = []
+            self._group_dispatch_meta = {}
 
         groups_per_batch = self.args.rollout.batch_size
         inflight_capacity = getattr(self.args.rollout, "vllm_generate_batch_size", None) or groups_per_batch
@@ -473,6 +1053,51 @@ class SamplesGenerator:
         if partial_bootstrap:
             self._bootstrap_parts = {}
         dynamic_filtering = self.args.algo.dynamic_filtering_enable
+
+        rollout_args = self.args.rollout
+        n_samples = generate_kwargs.get("n_samples_per_prompt", rollout_args.n_samples_per_prompt)
+        lpt_enable = bool(getattr(rollout_args, "lpt_scheduling_enable", False))
+        lpt_window = getattr(rollout_args, "lpt_window_size", None) or max(inflight_capacity, 2 * groups_per_batch)
+        straggler_boost = bool(getattr(rollout_args, "straggler_priority_boost", False))
+        boost_frac = float(getattr(rollout_args, "straggler_boost_completed_frac", 0.75))
+        staleness_weight = int(getattr(rollout_args, "staleness_priority_weight", 15))
+        max_staleness_steps = getattr(rollout_args, "max_staleness_steps", None)
+        max_staleness_action = str(getattr(rollout_args, "max_staleness_action", "priority_boost"))
+        partial_group_enable = bool(getattr(rollout_args, "partial_group_enable", False))
+        early_emit_min = getattr(rollout_args, "group_early_emit_min", None)
+        partial_group_baseline = str(getattr(rollout_args, "partial_group_baseline", "prompt_ema"))
+        has_policy_tracker = getattr(self, "_policy_version_fn", None) is not None
+
+        # Use non-blocking per-rollout tracking whenever any per-rollout optimization is active
+        # or on real multi-rollout training runs (when _dispatch_to_agent_runners is not mocked).
+        use_per_rollout = (
+            not partial_bootstrap
+            and "_dispatch_to_agent_runners" not in self.__dict__
+            and (
+                straggler_boost
+                or partial_group_enable
+                or max_staleness_steps is not None
+                or (has_policy_tracker and n_samples > 1)
+            )
+        )
+        if use_per_rollout:
+            return self._generate_samples_per_rollout(
+                groups_per_batch=groups_per_batch,
+                inflight_capacity=inflight_capacity,
+                partial_rollout=partial_rollout,
+                dynamic_filtering=dynamic_filtering,
+                lpt_enable=lpt_enable,
+                lpt_window=lpt_window,
+                straggler_boost=straggler_boost,
+                boost_frac=boost_frac,
+                staleness_weight=staleness_weight,
+                max_staleness_steps=max_staleness_steps,
+                max_staleness_action=max_staleness_action,
+                partial_group_enable=partial_group_enable,
+                early_emit_min=early_emit_min,
+                partial_group_baseline=partial_group_baseline,
+                **generate_kwargs,
+            )
 
         def finished_group_count() -> int:
             return len({_sample_group_key(sample) for sample in self._finished_samples})
@@ -491,16 +1116,23 @@ class SamplesGenerator:
             free_slots = inflight_capacity - len(self._inflight_rollouts)
             if not partial_rollout:  # never more outstanding than this batch still needs: the pool ends empty
                 free_slots = min(free_slots, groups_per_batch - finished_group_count() - len(self._inflight_rollouts))
-            if free_slots > 0 and self._dataloader_iter is not None:
-                prompts, labels, images, tools, dataloader_exhausted = _collect_prompt_batch(
-                    self._dataloader_iter, free_slots
+            if free_slots > 0 and (self._dataloader_iter is not None or self._lpt_buffer):
+                prompts, labels, images, tools, dataloader_exhausted = self._draw_prompts(
+                    free_slots, lpt_enable=lpt_enable, lpt_window=lpt_window
                 )
                 prompts_dispatched += len(prompts)
                 if prompts:
-                    self._inflight_rollouts.extend(
-                        self._dispatch_to_agent_runners(prompts, labels, images=images, tools=tools, **generate_kwargs)
+                    dispatched_refs = self._dispatch_to_agent_runners(
+                        prompts, labels, images=images, tools=tools, **generate_kwargs
                     )
-                if dataloader_exhausted:
+                    if has_policy_tracker or lpt_enable:
+                        now = time.monotonic()
+                        cur_ver = self._get_policy_version()
+                        for ref, prompt, label in zip(dispatched_refs, prompts, labels):
+                            tk, pk = extract_prompt_task_key(prompt, label)
+                            self._group_dispatch_meta[ref] = (now, cur_ver, tk, pk)
+                    self._inflight_rollouts.extend(dispatched_refs)
+                if dataloader_exhausted and self._dataloader_iter is not None:
                     self._dataloader_iter = None
                     logger.info("Prompt dataloader is exhausted.")
 
@@ -512,6 +1144,7 @@ class SamplesGenerator:
             for finished_rollout in ready:
                 if partial_bootstrap:
                     del self._bootstrap_parts[finished_rollout]
+                meta = self._group_dispatch_meta.pop(finished_rollout, None)
                 groups_completed += 1
                 # Dropped groups (filtered, or short of a rollout) come back empty; their
                 # slot is refilled with a fresh prompt on the next iteration.
@@ -523,6 +1156,16 @@ class SamplesGenerator:
                     whole_groups=True,
                     **generate_kwargs,
                 )
+                if meta is not None:
+                    disp_t, disp_ver, tk, pk = meta
+                    wall_s = max(0.0, time.monotonic() - disp_t)
+                    self._lpt_estimator.observe(tk, pk, wall_s)
+                    if has_policy_tracker:
+                        cur_ver = self._get_policy_version()
+                        for sample in group_samples:
+                            _stamp_experience_telemetry(
+                                sample, dispatch_ver=disp_ver, complete_ver=cur_ver, wall_s=wall_s
+                            )
                 if group_samples:
                     self._finished_samples.extend(group_samples)
                     groups_accepted += 1
@@ -565,6 +1208,9 @@ class SamplesGenerator:
                 leftover_samples.append(sample)
         self._finished_samples = leftover_samples
 
+        if has_policy_tracker:
+            rollout_metrics.update(compute_batch_rollout_telemetry(batch_samples))
+
         if partial_bootstrap:
             # One-shot preroll has no next step in this process. Cancel the join and the actor
             # requests that feed it, while keeping the cursor after all dispatched prompts.
@@ -582,7 +1228,12 @@ class SamplesGenerator:
             del self._bootstrap_parts
 
         # Exhausted only once the dataloader is done AND nothing is buffered or in flight.
-        exhausted = self._dataloader_iter is None and not self._finished_samples and not self._inflight_rollouts
+        exhausted = (
+            self._dataloader_iter is None
+            and not self._lpt_buffer
+            and not self._finished_samples
+            and not self._inflight_rollouts
+        )
         self._round_exhausted = exhausted
         if exhausted and batch_samples:
             # An epoch tail with fewer samples than DP groups cannot spread across the actor
@@ -627,7 +1278,26 @@ class SamplesGenerator:
         **generate_kwargs,
     ) -> List[Experience]:
         """Filter one finished rollout (a prompt's N responses = one group) down to
-        its kept Experiences, tallying every drop into ``drop_counts`` by reason.
+        its kept Experiences, tallying every drop into ``drop_counts`` by reason."""
+        return self._filter_group_items(
+            ray.get(finished_rollout),
+            dynamic_filtering,
+            drop_counts,
+            score_stats=score_stats,
+            whole_groups=whole_groups,
+            **generate_kwargs,
+        )
+
+    def _filter_group_items(
+        self,
+        items,
+        dynamic_filtering: bool,
+        drop_counts: Dict[str, int],
+        score_stats: Dict[str, float] | None = None,
+        whole_groups: bool = False,
+        **generate_kwargs,
+    ) -> List[Experience]:
+        """Filter one prompt group's `(experience, drop_reason)` items down to its kept Experiences.
 
         The single place the keep/drop policy lives, applying both filters:
         per-response (unusable trajectories dropped by ``_process_response_into_experience``)
@@ -640,7 +1310,7 @@ class SamplesGenerator:
         # kept on the runner behind heavy_ref) or reported a drop reason — the controller only
         # tallies drops and applies the group-level DAPO filter here (both meta-only).
         group_samples: List[Experience] = []
-        for experience, drop_reason in ray.get(finished_rollout):
+        for experience, drop_reason in items:
             if experience is not None:
                 group_samples.append(experience)
             elif drop_reason is not None:

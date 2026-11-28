@@ -609,16 +609,24 @@ class BaseRLTrainer:
 
 @ray.remote(num_cpus=0)
 class VLLMLock:
-    """Cross-actor mutex for vLLM critical sections."""
+    """Cross-actor mutex for vLLM critical sections + monotonic policy_version counter."""
 
     def __init__(self):
         self._lock = asyncio.Lock()
+        self._policy_version = 0
 
     async def acquire(self):
         await self._lock.acquire()
 
     async def release(self):
         self._lock.release()
+
+    async def get_policy_version(self) -> int:
+        return self._policy_version
+
+    async def bump_policy_version(self) -> int:
+        self._policy_version += 1
+        return self._policy_version
 
 
 @ray.remote
@@ -654,11 +662,16 @@ class GenerateSamplesActor:
         env_resource = os.environ.get("MOLT_AGENT_RUNNER_RESOURCE", "").strip()
         if env_resource:
             runner_opts["resources"] = {env_resource: 1}
+        priority_scheduling = (
+            getattr(strategy.args.vllm, "scheduling_policy", "fcfs") == "priority"
+            or bool(getattr(strategy.args.rollout, "straggler_priority_boost", False))
+        )
         agent_runners = [
             AgentRunnerActor.options(**runner_opts).remote(
                 strategy.args.train.agent_path,
                 router_url,
                 model_path=pretrain,
+                priority_scheduling=priority_scheduling,
             )
             for _ in range(num_runners)
         ]
@@ -669,6 +682,7 @@ class GenerateSamplesActor:
             eval_dataloader=self.eval_dataloader,
             tokenizer=tokenizer,
             agent_runners=agent_runners,
+            policy_version_fn=(lambda: ray.get(vllm_lock.get_policy_version.remote())) if vllm_lock is not None else None,
         )
 
         self.vllm_lock = vllm_lock
@@ -703,12 +717,29 @@ class GenerateSamplesActor:
             "rollout": {
                 k: v
                 for k, v in vars(self.args.rollout).items()
-                if k not in {"num_runners", "vllm_generate_batch_size", "max_tokens_per_gpu"}
+                if k
+                not in {
+                    "num_runners",
+                    "vllm_generate_batch_size",
+                    "max_tokens_per_gpu",
+                    "straggler_priority_boost",
+                    "straggler_boost_completed_frac",
+                    "staleness_priority_weight",
+                    "max_staleness_steps",
+                    "max_staleness_action",
+                    "lpt_scheduling_enable",
+                    "lpt_window_size",
+                    "lpt_ema_alpha",
+                    "partial_group_enable",
+                    "group_early_emit_min",
+                    "partial_group_baseline",
+                    "partial_group_ema_alpha",
+                }
             },
             "vllm": {
                 k: v
                 for k, v in vars(self.args.vllm).items()
-                if k not in {"num_engines", "router_policy", "gpu_memory_utilization"}
+                if k not in {"num_engines", "router_policy", "gpu_memory_utilization", "scheduling_policy", "fp8_routed_experts"}
             },
             "reward": vars(self.args.reward),
             "filter": (self.args.algo.dynamic_filtering_enable, self.args.algo.dynamic_filtering_range),
@@ -1140,6 +1171,7 @@ class TrainingActor(BaseRLTrainer):
             if self.vllm_engines:
                 batch_vllm_engine_call(self.vllm_engines, "pause_generation")
             super().broadcast_to_vllm()
+            ray.get(self.vllm_lock.bump_policy_version.remote())
             if self._prefix_caching_enabled:
                 if self.vllm_engines:
                     batch_vllm_engine_call(self.vllm_engines, "reset_prefix_cache")

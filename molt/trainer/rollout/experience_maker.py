@@ -226,10 +226,30 @@ class RemoteExperienceMaker:
         sample_to_rollout: list = []
         prompt_groups: dict = {}  # prompt id -> rollout rows (preserves first-seen order)
         first_seen: dict = {}
-        for rid, gid, reward in zip(rollout_ids, group_ids, rewards):
+        has_ext = any(
+            isinstance(getattr(e, "info", None), dict) and "external_baseline" in e.info for e in experiences
+        )
+        if has_ext:
+            sample_ext = torch.cat(
+                [
+                    e.info["external_baseline"].float().reshape(-1)
+                    if isinstance(getattr(e, "info", None), dict) and "external_baseline" in e.info
+                    else torch.full((len(e.index),), float("nan"), dtype=torch.float32)
+                    for e in experiences
+                ],
+                dim=0,
+            )
+            rollout_ext: list = []
+        else:
+            sample_ext = None
+            rollout_ext = []
+
+        for idx, (rid, gid, reward) in enumerate(zip(rollout_ids, group_ids, rewards)):
             if rid not in first_seen:
                 first_seen[rid] = len(rollout_rewards)
                 rollout_rewards.append(reward)
+                if sample_ext is not None:
+                    rollout_ext.append(sample_ext[idx])
                 prompt_groups.setdefault(gid, []).append(first_seen[rid])
             sample_to_rollout.append(first_seen[rid])
 
@@ -238,6 +258,7 @@ class RemoteExperienceMaker:
             "groups": list(prompt_groups.values()),
             "sample_to_rollout": torch.tensor(sample_to_rollout),
             "exp_len": exp_len,
+            "external_baselines": torch.stack(rollout_ext) if sample_ext is not None else None,
         }
 
     @staticmethod
@@ -295,6 +316,7 @@ class RemoteExperienceMaker:
             length_adaptive_alpha=args.algo.advantage.length_adaptive_alpha,
             values=[exp.values for exp in experiences] if needs_values else None,
             no_whiten=args.algo.advantage.no_whiten,
+            external_baselines=rollouts.get("external_baselines"),
         )
         advantages, returns = get_advantage_estimator(self.advantage_estimator)(rewards, rollouts["groups"], ctx)
 
