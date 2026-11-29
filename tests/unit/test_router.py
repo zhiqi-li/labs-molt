@@ -233,11 +233,45 @@ def test_post_fails_fast_on_4xx(monkeypatch):
 
 
 def test_align_features_to_canonical_uses_image_token_run():
-    # render's mm_placeholders are DISCARDED (omni3 over-counts + its offset points at IMG_START, not
+    # render's mm_placeholders are DISCARDED (omni3 over-counts 274 vs 272 + its offset points at IMG_START, not
     # the placeholder). We take offset+length from the run of image_token_id in the canonical prompt.
-    features = {"mm_placeholders": {"image": [{"offset": 8, "length": 274}]}}  # render's bogus range
-    _align_features_to_canonical(features, canonical=[1, 18, 18, 2], image_token_id=18)
-    assert features["mm_placeholders"]["image"][0] == {"offset": 1, "length": 2}
+    features = {"mm_placeholders": {"image": [{"offset": 8, "length": 274}]}}  # render's omni3 range (+2 markers)
+    _align_features_to_canonical(features, canonical=[1, *([18] * 272), 2], image_token_id=18)
+    assert features["mm_placeholders"]["image"][0] == {"offset": 1, "length": 272}
+
+
+def test_align_features_rejects_extra_stray_image_token_run():
+    # A stray generated image_token_id creates an extra contiguous run; without checking the full
+    # canonical prompt, all subsequent images shift +1 and splice 64-token embeds into 640-token runs.
+    features = {"mm_placeholders": {"image": [{"offset": 0, "length": 64}, {"offset": 0, "length": 640}]}}
+    canonical = [1, 18, 9, *([18] * 64), 9, *([18] * 640), 2]
+    with pytest.raises(ValueError, match="run count mismatch"):
+        _align_features_to_canonical(features, canonical=canonical, image_token_id=18)
+
+
+def test_align_features_rejects_kwargs_and_hashes_count_mismatch():
+    canonical = [0, 18, 18, 9, 18, 18, 0]
+    bad_kwargs = {
+        "mm_placeholders": {"image": [{"offset": 0, "length": 2}, {"offset": 0, "length": 2}]},
+        "kwargs_data": {"image": ["kw0"]},
+    }
+    with pytest.raises(ValueError, match="kwargs_data count mismatch"):
+        _align_features_to_canonical(bad_kwargs, canonical=canonical, image_token_id=18)
+
+    bad_hashes = {
+        "mm_placeholders": {"image": [{"offset": 0, "length": 2}, {"offset": 0, "length": 2}]},
+        "mm_hashes": {"image": ["h0", "h1", "h2"]},
+    }
+    with pytest.raises(ValueError, match="mm_hashes count mismatch"):
+        _align_features_to_canonical(bad_hashes, canonical=canonical, image_token_id=18)
+
+
+def test_align_features_rejects_large_placeholder_length_mismatch():
+    # Exact reproduction of 64-token image paired with 640-token placeholder run.
+    features = {"mm_placeholders": {"image": [{"offset": 0, "length": 64}]}}
+    canonical = [1, *([18] * 640), 2]
+    with pytest.raises(ValueError, match="placeholder length mismatch"):
+        _align_features_to_canonical(features, canonical=canonical, image_token_id=18)
 
 
 def test_generate_vlm_renders_realigns_then_generates():
@@ -563,7 +597,7 @@ class _RenderByContentHttp:
         self.calls.append((url, json, headers))
         if url == RENDER:
             urls = [c["image_url"]["url"] for c in json["messages"][0]["content"]]
-            features = {"mm_placeholders": {"image": [{"offset": 9, "length": 99} for _ in urls]},
+            features = {"mm_placeholders": {"image": [{"offset": 9, "length": 2} for _ in urls]},
                         "kwargs_data": {"image": ["kw:" + u[-24:] for u in urls]},
                         "mm_hashes": {"image": ["h:" + u[-12:] for u in urls]}}
             if self.extra:
@@ -636,3 +670,66 @@ def test_render_cache_is_off_by_default_and_bounded(monkeypatch):
     for i in range(RouterGenerateClient.RENDER_CACHE_SESSIONS + 5):
         asyncio.run(client.generate([1, 18, 18, 2], _sp(), multi_modal_data={"image": images}, session_id=f"s{i}"))
     assert len(client._render_cache) == RouterGenerateClient.RENDER_CACHE_SESSIONS
+
+
+def test_render_cache_preserves_rendered_lengths_and_catches_cached_mismatch(monkeypatch):
+    from PIL import Image
+
+    monkeypatch.setenv("MOLT_RENDER_CACHE", "1")
+    img = Image.new("RGB", (4, 4))
+    render_payload = {
+        "token_ids": [],
+        "features": {
+            "mm_placeholders": {"image": [{"offset": 0, "length": 64}]},
+            "kwargs_data": {"image": ["kw0"]},
+            "mm_hashes": {"image": ["h0"]},
+        },
+    }
+    http = _FakeHttp({RENDER: render_payload, GEN: _gen_resp([90])})
+    client = RouterGenerateClient(http, image_token_id=18)
+
+    # Turn 1: matches 64 placeholders cleanly and populates the session render cache.
+    asyncio.run(client.generate([1, *([18] * 64), 2], _sp(), multi_modal_data={"image": [img]}, session_id="s-len"))
+    assert sum(1 for u, _, _ in http.calls if u == GEN) == 1
+
+    # Turn 2: reuses the cached image (no new /render call), but canonical prompt now has 640 placeholders.
+    # Cached rendered length (64) must still catch the 64 vs 640 mismatch BEFORE calling /generate.
+    with pytest.raises(ValueError, match="placeholder length mismatch"):
+        asyncio.run(
+            client.generate([1, *([18] * 640), 2], _sp(), multi_modal_data={"image": [img]}, session_id="s-len")
+        )
+    assert sum(1 for u, _, _ in http.calls if u == RENDER) == 1
+    assert sum(1 for u, _, _ in http.calls if u == GEN) == 1
+
+
+def test_agent_runner_degrades_placeholder_mismatch_to_single_rollout_drop():
+    from PIL import Image
+
+    render_payload = {
+        "token_ids": [],
+        "features": {
+            "mm_placeholders": {"image": [{"offset": 0, "length": 64}]},
+            "kwargs_data": {"image": ["kw0"]},
+            "mm_hashes": {"image": ["h0"]},
+        },
+    }
+    http = _FakeHttp({RENDER: render_payload, GEN: _gen_resp([90])})
+    client = RouterGenerateClient(http, image_token_id=18)
+
+    class _MismatchRunner:
+        async def execute(self, *, llm_engine, **_kwargs):
+            await llm_engine.generate(
+                [1, *([18] * 640), 2], _sp(), multi_modal_data={"image": [Image.new("RGB", (4, 4))]}
+            )
+            return SimpleNamespace()
+
+    actor_cls = getattr(AgentRunnerActor, "__ray_actor_class__", AgentRunnerActor)
+    actor = object.__new__(actor_cls)
+    actor._runner = _MismatchRunner()
+    actor._tokenizer = None
+    actor._client = client
+    actor._media_ids = set()
+
+    results = asyncio.run(actor.run_group("prompt", "label", None, _sp(), 128, 1, group_id="g-mm"))
+    assert results == [(None, "runner_error")]
+    assert sum(1 for u, _, _ in http.calls if u == GEN) == 0

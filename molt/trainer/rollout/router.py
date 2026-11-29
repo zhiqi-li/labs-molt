@@ -198,38 +198,64 @@ def _image_data_uri(image) -> str:
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-def _align_features_to_canonical(features: dict, canonical: list, image_token_id) -> None:
+def _align_features_to_canonical(
+    features: dict, canonical: list, image_token_id, *, max_length_delta: int = 2
+) -> None:
     """Point render's mm features at the image-placeholder run(s) in our canonical HF prompt IN PLACE.
 
     vLLM splices each image's N vision embeds (from ``kwargs_data``) into a contiguous run of
-    ``image_token_id`` tokens. We DISCARD render's own ``mm_placeholders`` and take offset+length from
-    the canonical runs: for omni3 render over-counts (274, including the IMG_START/END markers) vs the
+    ``image_token_id`` tokens. We DISCARD render's own ``mm_placeholders`` offsets and take offset+length
+    from the canonical runs: for omni3 render over-counts (274, including the IMG_START/END markers) vs the
     272 embeds, and its offset points AT a marker — trusting it splices the wrong count into the wrong
     span (e.g. length 1 -> 1 embed spliced while the actor forwards all 272 -> train/rollout token
     mismatch). The canonical id-``image_token_id`` runs match the embeds by construction (the same HF
-    processor built both the prompt and the training pixel_values). One run per image, left to right."""
+    processor built both the prompt and the training pixel_values). One run per image, left to right.
+
+    Validates exact run-count parity (catching stray generated ``image_token_id`` runs that would shift
+    all subsequent images), ``kwargs_data``/``mm_hashes`` count parity, and per-image length agreement
+    within ``max_length_delta`` (allowing omni3's +2 marker over-count while rejecting real mismatches
+    like 64 vs 640 before ``/inference/v1/generate``, degrading to a single dropped rollout instead of
+    killing vLLM EngineCore with ``EngineDeadError``)."""
     ph = features.get("mm_placeholders")
     if not isinstance(ph, dict) or not ph.get("image"):
         raise ValueError("render features missing image mm_placeholders")
     if image_token_id is None:
         raise ValueError("image_token_id is required to align mm placeholders to the canonical prompt")
-    runs, search, n = [], 0, len(canonical)
-    for i in range(len(ph["image"])):
-        start = search
-        while start < n and canonical[start] != image_token_id:
-            start += 1
-        if start >= n:
-            raise ValueError(f"image placeholder token {image_token_id} not found in canonical prompt (image {i})")
-        end = start + 1
-        while end < n and canonical[end] == image_token_id:
-            end += 1
-        runs.append({"offset": start, "length": end - start})
-        search = end
+    rendered = ph["image"]
+    expected_count = len(rendered)
+
+    runs, pos, n = [], 0, len(canonical)
+    while pos < n:
+        if canonical[pos] != image_token_id:
+            pos += 1
+            continue
+        start = pos
+        pos += 1
+        while pos < n and canonical[pos] == image_token_id:
+            pos += 1
+        runs.append({"offset": start, "length": pos - start})
+
+    if len(runs) != expected_count:
+        raise ValueError(
+            f"image placeholder run count mismatch: canonical has {len(runs)} runs of token "
+            f"{image_token_id}, render returned {expected_count} images"
+        )
+    for key in ("kwargs_data", "mm_hashes"):
+        block = features.get(key)
+        if isinstance(block, dict) and isinstance(block.get("image"), list) and len(block["image"]) != expected_count:
+            raise ValueError(f"image {key} count mismatch: got {len(block['image'])}, expected {expected_count}")
+    for i, (rend, run) in enumerate(zip(rendered, runs)):
+        rend_len = rend.get("length") if isinstance(rend, dict) else None
+        if isinstance(rend_len, int) and rend_len > 0 and abs(rend_len - run["length"]) > max_length_delta:
+            raise ValueError(
+                f"image {i} placeholder length mismatch: render={rend_len}, canonical={run['length']} "
+                f"(max_delta={max_length_delta})"
+            )
     ph["image"] = runs
 
 
 def _image_items(features: dict, count: int):
-    """(kwargs_data items, mm_hashes items) of an image-only render of ``count`` images, else None."""
+    """(kwargs_data items, mm_hashes items, rendered lengths) of an image-only render of ``count`` images, else None."""
     required = {"mm_placeholders", "kwargs_data", "mm_hashes"}
     allowed = required | {"mm_metadata"}
     if not required.issubset(features) or not set(features).issubset(allowed):
@@ -239,10 +265,22 @@ def _image_items(features: dict, count: int):
     meta = features.get("mm_metadata")
     if meta is not None and (not isinstance(meta, dict) or set(meta) != {"image"}):
         return None
-    kwargs, hashes = features["kwargs_data"]["image"], features["mm_hashes"]["image"]
-    if not isinstance(kwargs, list) or not isinstance(hashes, list) or len(kwargs) != count or len(hashes) != count:
+    ph, kwargs, hashes = (
+        features["mm_placeholders"]["image"],
+        features["kwargs_data"]["image"],
+        features["mm_hashes"]["image"],
+    )
+    if (
+        not isinstance(ph, list)
+        or not isinstance(kwargs, list)
+        or not isinstance(hashes, list)
+        or len(ph) != count
+        or len(kwargs) != count
+        or len(hashes) != count
+    ):
         return None
-    return list(kwargs), list(hashes)
+    lengths = [int(p.get("length") or 0) if isinstance(p, dict) else 0 for p in ph]
+    return list(kwargs), list(hashes), lengths
 
 
 class RouterGenerateClient:
@@ -395,13 +433,13 @@ class RouterGenerateClient:
         cached = self._render_cache.pop(session_id, None)
         k = 0
         if cached is not None:
-            old, _, _ = cached
+            old = cached[0]
             while k < min(len(old), len(images)) and images[k] is old[k]:
                 k += 1
             if k < len(old):  # not an extension of the cached list: render everything again
                 k = 0
         if k and k == len(images):
-            kwargs, hashes = cached[1], cached[2]
+            kwargs, hashes, lengths = cached[1], cached[2], cached[3]
         else:
             new = await render(images[k:])
             items = _image_items(new, len(images) - k)
@@ -409,15 +447,19 @@ class RouterGenerateClient:
                 return new if k == 0 else await render(images)
             kwargs = (cached[1][:k] if k else []) + items[0]
             hashes = (cached[2][:k] if k else []) + items[1]
+            lengths = (cached[3][:k] if k else []) + items[2]
             if k == 0:
-                self._remember(session_id, images, kwargs, hashes)
+                self._remember(session_id, images, kwargs, hashes, lengths)
                 return new
-        self._remember(session_id, images, kwargs, hashes)
-        return {"mm_placeholders": {"image": [{"offset": 0, "length": 0} for _ in images]},
-                "kwargs_data": {"image": list(kwargs)}, "mm_hashes": {"image": list(hashes)}}
+        self._remember(session_id, images, kwargs, hashes, lengths)
+        return {
+            "mm_placeholders": {"image": [{"offset": 0, "length": ln} for ln in lengths]},
+            "kwargs_data": {"image": list(kwargs)},
+            "mm_hashes": {"image": list(hashes)},
+        }
 
-    def _remember(self, session_id, images, kwargs, hashes):
-        self._render_cache[session_id] = (images, list(kwargs), list(hashes))
+    def _remember(self, session_id, images, kwargs, hashes, lengths):
+        self._render_cache[session_id] = (images, list(kwargs), list(hashes), list(lengths))
         while len(self._render_cache) > self.RENDER_CACHE_SESSIONS:
             self._render_cache.popitem(last=False)
 
