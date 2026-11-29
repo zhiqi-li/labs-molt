@@ -162,12 +162,11 @@ class WorkerWrap:
 
 
 def _online_derived_scale_params(held: set[str], loaded: set[str]) -> set[str]:
-    """Return online-quantized MoE scale params whose parent BF16 weight was loaded.
+    """Return online-quantized MoE or dense-linear scale params whose parent BF16 weight was loaded.
 
-    With online FP8 routed-experts quantization, the trainer broadcasts BF16 expert
-    weights (``w13_weight`` / ``w2_weight``) and vLLM's ``process_weights_after_loading``
-    recomputes ``w13_weight_scale[_inv]`` / ``w2_weight_scale[_inv]`` in place. Those
-    derived scale tensors are refreshed iff their parent weight was assigned.
+    With online FP8 quantization (routed experts or dense linear), the trainer broadcasts BF16
+    weights and vLLM's ``process_weights_after_loading`` recomputes ``*weight_scale[_inv]`` in
+    place. Those derived scale tensors are refreshed iff their parent weight was assigned.
     """
     derived = set()
     for name in held:
@@ -176,6 +175,8 @@ def _online_derived_scale_params(held: set[str], loaded: set[str]) -> set[str]:
             ".w2_weight_scale_inv",
             ".w13_weight_scale",
             ".w2_weight_scale",
+            ".weight_scale_inv",
+            ".weight_scale",
         ):
             if name.endswith(suffix):
                 parent = name[: -len("_scale_inv")] if suffix.endswith("_scale_inv") else name[: -len("_scale")]

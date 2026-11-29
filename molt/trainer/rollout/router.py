@@ -47,6 +47,18 @@ import aiohttp
 import numpy as np
 import ray
 
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
+
+def _fast_json_dumps(payload) -> bytes:
+    """Serialize large token_ids / features payloads using orjson when installed (15-30x faster, GIL-free)."""
+    if _orjson is not None:
+        return _orjson.dumps(payload)
+    return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
 # Active rollout group id for the current asyncio task (set by AgentRunnerActor.run_group).
 # Lets RouterGenerateClient resolve dynamic straggler/aging priority transparently for both
 # StepEnvRunner (direct call) and ChatAgentRunner (session registered at execute()).
@@ -193,8 +205,11 @@ def _inference_sampling_params(sp) -> dict:
 def _image_data_uri(image) -> str:
     """PIL image -> a ``data:`` URI for the render endpoint's ``image_url`` content."""
     buf = io.BytesIO()
-    # compress_level=1 is 100% lossless (identical RGB pixels) and ~4-5x faster than default zlib level 6.
-    image.convert("RGB").save(buf, format="PNG", compress_level=1)
+    # compress_level=1 (default) or 0 (MOLT_RENDER_PNG_COMPRESS_LEVEL=0, stored-block lossless PNG)
+    # are both 100% lossless (bit-identical RGB pixels); level 0 cuts PNG encode/decode CPU 5-10x.
+    level = int(os.environ.get("MOLT_RENDER_PNG_COMPRESS_LEVEL", "1") or "1")
+    level = max(0, min(9, level))
+    image.convert("RGB").save(buf, format="PNG", compress_level=level)
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
@@ -301,7 +316,7 @@ class RouterGenerateClient:
     # image processor's per-image budget is independent of the image count below ~512 images; checked bitwise on
     # the M2 processor), so a turn renders only its new images and reuses the earlier items. mm_placeholders are
     # rebuilt by _align_features_to_canonical anyway. Off by default; the engine-side mm cache stays off.
-    RENDER_CACHE_SESSIONS = 16
+    RENDER_CACHE_SESSIONS = 64
 
     def __init__(
         self,
@@ -317,14 +332,23 @@ class RouterGenerateClient:
         self.image_token_id = image_token_id  # HF processor's image placeholder id (VLM realign)
         self._engine_urls = [str(u).rstrip("/") for u in engine_urls] if engine_urls else None
         self._render_cache_on = os.environ.get("MOLT_RENDER_CACHE") == "1"
+        self._render_cache_sessions = max(
+            1, int(os.environ.get("MOLT_RENDER_CACHE_SESSIONS", str(self.RENDER_CACHE_SESSIONS)) or self.RENDER_CACHE_SESSIONS)
+        )
         self._render_cache = OrderedDict()  # session id -> (images, kwargs_data items, mm_hashes items), LRU
         self._delta_mm_on = self._render_cache_on and float(os.environ.get("MOLT_VLLM_MM_CACHE_GB", "0") or 0) > 0
         self._sent_mm_hashes = OrderedDict()  # session id -> (target_base, set[mm_hash]), LRU
+        self.delta_mm_elided_ct = 0
+        self.delta_mm_rehydrate_ct = 0
         # Dynamic vLLM priority scheduling (only emits `priority` in request body when True,
         # since vLLM raises a 400 error if priority != 0 is sent to an FCFS-scheduled engine).
         self._priority_scheduling = bool(priority_scheduling)
         self._group_priorities: dict[str, int] = {}
         self._session_to_group: dict[str, str] = {}
+
+    def invalidate_mm_cache(self) -> None:
+        """Clear engine-side sent MM hash tracking (e.g., after an engine restart or cache flush)."""
+        self._sent_mm_hashes.clear()
 
     def register_session_group(self, session_id: str, group_id: Optional[str]) -> None:
         if session_id and group_id:
@@ -369,7 +393,7 @@ class RouterGenerateClient:
         else:
             hashes = set()
         self._sent_mm_hashes[session_id] = (target_base, hashes)
-        while len(self._sent_mm_hashes) > self.RENDER_CACHE_SESSIONS:
+        while len(self._sent_mm_hashes) > self._render_cache_sessions:
             self._sent_mm_hashes.popitem(last=False)
         return hashes
 
@@ -402,10 +426,7 @@ class RouterGenerateClient:
         )
         raw_bytes = None
         if use_raw:
-            raw_bytes = await asyncio.to_thread(
-                lambda b: json.dumps(b, separators=(",", ":")).encode("utf-8"),
-                body,
-            )
+            raw_bytes = await asyncio.to_thread(_fast_json_dumps, body)
             headers = {**(headers or {}), "Content-Type": "application/json"}
         for attempt in range(max_attempts):
             try:
@@ -460,7 +481,7 @@ class RouterGenerateClient:
 
     def _remember(self, session_id, images, kwargs, hashes, lengths):
         self._render_cache[session_id] = (images, list(kwargs), list(hashes), list(lengths))
-        while len(self._render_cache) > self.RENDER_CACHE_SESSIONS:
+        while len(self._render_cache) > self._render_cache_sessions:
             self._render_cache.popitem(last=False)
 
     async def _render(self, images, session_id):
@@ -510,11 +531,13 @@ class RouterGenerateClient:
                 delta_body = {**body, "features": delta_features}
                 try:
                     out = await self._post("/inference/v1/generate", delta_body, session_id, max_attempts=1)
+                    self.delta_mm_elided_ct += elided
                 except aiohttp.ClientResponseError as e:
-                    if e.status >= 500:
+                    if e.status in (400, 404, 422) or e.status >= 500:
                         # Post-refit or LRU eviction cleared vLLM's P1 mm_receiver_cache:
                         # immediately resend full kwargs_data once to repopulate the engine cache.
                         sent.clear()
+                        self.delta_mm_rehydrate_ct += 1
                         out = await self._post("/inference/v1/generate", body, session_id)
                     else:
                         raise

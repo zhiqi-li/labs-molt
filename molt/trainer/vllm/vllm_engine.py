@@ -137,6 +137,114 @@ def build_fp8_routed_experts_engine_kwargs(mode: Optional[str]) -> dict[str, Any
     }
 
 
+_FP8_DENSE_LINEAR_MODES = {
+    "mlp_per_block": {
+        "targets": {"language_model.*.mlp.*": "fp8_per_block"},
+    },
+    "mlp_per_channel": {
+        "targets": {"language_model.*.mlp.*": "fp8_per_channel"},
+    },
+    "trunk_per_block": {
+        "linear": "fp8_per_block",
+        "ignore": ["*visual*", "*lm_head*", "*embed_tokens*", "*in_proj_a*", "*in_proj_b*", "*in_proj_ba*"],
+    },
+    "trunk_per_channel": {
+        "linear": "fp8_per_channel",
+        "ignore": ["*visual*", "*lm_head*", "*embed_tokens*", "*in_proj_a*", "*in_proj_b*", "*in_proj_ba*"],
+    },
+}
+
+
+def build_fp8_dense_linear_engine_kwargs(mode: Optional[str]) -> dict[str, Any]:
+    """Build vLLM EngineArgs overrides for online FP8 dense-linear rollout quantization (e.g. Qwen3.5-27B TP=1).
+
+    Strictly keeps ViT (`*visual*`), `lm_head`, embeddings, GDN gates (`in_proj_a/b/z`, `A_log`, `dt_bias`),
+    and KV cache (`kv_cache_dtype="auto"`) in BF16/FP32. `mlp_*` quantizes ONLY language-model `*.mlp.*`
+    (Qwen3.5-27B language MLP dims 5120 / 17408 are 128-aligned; ViT MLP 4304 is excluded via `ignore`).
+    """
+    if mode is None:
+        return {}
+    norm = str(mode).strip().lower()
+    if norm in ("", "off", "0", "false", "none"):
+        return {}
+    spec = _FP8_DENSE_LINEAR_MODES.get(norm)
+    if spec is None:
+        raise ValueError(
+            "vllm.fp8_dense_linear must be one of {'off', 'mlp_per_block', 'mlp_per_channel', "
+            f"'trunk_per_block', 'trunk_per_channel'}}, got {mode!r}."
+        )
+    qcfg = {
+        k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
+        for k, v in spec.items()
+    }
+    return {
+        "quantization": "online",
+        "quantization_config": qcfg,
+        "kv_cache_dtype": "auto",
+    }
+
+
+def parse_spec_batch_schedule(raw: Optional[str]) -> list[tuple[int, int, int]]:
+    """Parse ``"1:2=16,3:4=10,5:1024=8"`` into vLLM ``num_speculative_tokens_per_batch_size`` tuples.
+
+    Each entry is ``lo:hi=k`` (inclusive batch-size range ``[lo, hi]`` -> ``k`` speculative tokens).
+    Raises ValueError on malformed syntax, inverted bounds, negative k, or overlapping ranges.
+    """
+    if raw is None or not str(raw).strip():
+        return []
+    parsed: list[tuple[int, int, int]] = []
+    for chunk in str(raw).split(","):
+        item = chunk.strip()
+        if not item:
+            continue
+        if "=" not in item or ":" not in item.split("=", 1)[0]:
+            raise ValueError(f"Invalid MOLT_VLLM_SPEC_BATCH_SCHEDULE entry {item!r}; expected 'lo:hi=k'.")
+        bounds_s, k_s = item.split("=", 1)
+        lo_s, hi_s = bounds_s.split(":", 1)
+        try:
+            lo, hi, k = int(lo_s.strip()), int(hi_s.strip()), int(k_s.strip())
+        except ValueError as exc:
+            raise ValueError(f"Non-integer value in MOLT_VLLM_SPEC_BATCH_SCHEDULE entry {item!r}.") from exc
+        if lo < 1 or hi < lo or k < 0:
+            raise ValueError(f"Invalid bounds/k in MOLT_VLLM_SPEC_BATCH_SCHEDULE entry {item!r}.")
+        parsed.append((lo, hi, k))
+    parsed.sort(key=lambda t: (t[0], t[1]))
+    for prev, curr in zip(parsed, parsed[1:]):
+        if curr[0] <= prev[1]:
+            raise ValueError(f"Overlapping batch-size ranges {prev} and {curr} in MOLT_VLLM_SPEC_BATCH_SCHEDULE.")
+    return parsed
+
+
+def build_hybrid_vllm_kwargs(
+    *,
+    prefix_match_unit: Optional[int] = None,
+    mamba_block_size: Optional[int] = None,
+    cudagraph_mm_encoder: Optional[bool] = None,
+) -> dict[str, Any]:
+    """Resolve opt-in vLLM 0.34+ hybrid-cache & ViT CUDA-graph kwargs (CLI > env > unset)."""
+    out: dict[str, Any] = {}
+    pmu = prefix_match_unit
+    if pmu is None:
+        raw_pmu = os.environ.get("MOLT_VLLM_PREFIX_MATCH_UNIT", "").strip()
+        pmu = int(raw_pmu) if raw_pmu else None
+    if pmu is not None and pmu > 0:
+        out["prefix_match_unit"] = int(pmu)
+
+    mbs = mamba_block_size
+    if mbs is None:
+        raw_mbs = os.environ.get("MOLT_VLLM_MAMBA_BLOCK_SIZE", "").strip()
+        mbs = int(raw_mbs) if raw_mbs else None
+    if mbs is not None and mbs > 0:
+        out["mamba_block_size"] = int(mbs)
+
+    cg_mm = cudagraph_mm_encoder
+    if cg_mm is None:
+        cg_mm = os.environ.get("MOLT_VLLM_CUDAGRAPH_MM_ENCODER", "0").strip() == "1"
+    if cg_mm:
+        out["compilation_config"] = {"cudagraph_mm_encoder": True}
+    return out
+
+
 def _filter_vllm_engine_kwargs(kwargs: dict) -> dict:
     supported_args = _async_engine_arg_names()
     if supported_args is None:
@@ -384,7 +492,10 @@ def create_vllm_engines(
     data_parallel_size: int = 1,
     max_logprobs: int = 0,
     fp8_routed_experts: Optional[str] = None,
+    fp8_dense_linear: Optional[str] = None,
     scheduling_policy: str = "fcfs",
+    prefix_match_unit: Optional[int] = None,
+    mamba_block_size: Optional[int] = None,
 ):
     """Spin up a set of vLLM Ray actors on a dedicated placement group.
 
@@ -629,15 +740,35 @@ def create_vllm_engines(
                 spec_cfg["suffix_decoding_max_tree_depth"] = int(
                     os.environ.get("MOLT_VLLM_SPEC_SUFFIX_DEPTH", "24")
                 )
+                corpus_toks = os.environ.get("MOLT_VLLM_SPEC_CORPUS_TOKENS", "").strip()
+                if corpus_toks:
+                    spec_cfg["suffix_decoding_corpus_tokens"] = int(corpus_toks)
+                max_cached = os.environ.get("MOLT_VLLM_SPEC_MAX_CACHED_REQUESTS", "").strip()
+                if max_cached:
+                    spec_cfg["suffix_decoding_max_cached_requests"] = int(max_cached)
             elif spec_method == "ngram":
                 spec_cfg["prompt_lookup_max"] = int(os.environ.get("MOLT_VLLM_SPEC_NGRAM_MAX", "4"))
                 spec_cfg["prompt_lookup_min"] = int(os.environ.get("MOLT_VLLM_SPEC_NGRAM_MIN", "2"))
+            batch_sched = parse_spec_batch_schedule(os.environ.get("MOLT_VLLM_SPEC_BATCH_SCHEDULE"))
+            if batch_sched:
+                spec_cfg["num_speculative_tokens_per_batch_size"] = batch_sched
+                spec_cfg["num_speculative_tokens"] = max(
+                    int(spec_cfg["num_speculative_tokens"]),
+                    max(k for _, _, k in batch_sched),
+                )
             actor_kwargs["speculative_config"] = spec_cfg
         elif mtp_num_speculative_tokens and mtp_num_speculative_tokens > 0:
             actor_kwargs["speculative_config"] = {
                 "method": "mtp",
                 "num_speculative_tokens": mtp_num_speculative_tokens,
             }
+
+        hybrid_kwargs = build_hybrid_vllm_kwargs(
+            prefix_match_unit=prefix_match_unit,
+            mamba_block_size=mamba_block_size,
+        )
+        if hybrid_kwargs:
+            actor_kwargs.update(hybrid_kwargs)
 
         if os.environ.get("MOLT_FP32_LM_HEAD", "0") == "1":
             hf_overrides = dict(actor_kwargs.get("hf_overrides") or {})
@@ -648,20 +779,27 @@ def create_vllm_engines(
         if effective_fp8_mode is None:
             effective_fp8_mode = os.environ.get("MOLT_VLLM_FP8_ROUTED_EXPERTS")
         fp8_kwargs = build_fp8_routed_experts_engine_kwargs(effective_fp8_mode)
-        if fp8_kwargs:
+        effective_dense_fp8 = fp8_dense_linear
+        if effective_dense_fp8 is None:
+            effective_dense_fp8 = os.environ.get("MOLT_VLLM_FP8_DENSE_LINEAR")
+        dense_fp8_kwargs = build_fp8_dense_linear_engine_kwargs(effective_dense_fp8)
+        if fp8_kwargs and dense_fp8_kwargs:
+            raise ValueError("vllm.fp8_routed_experts and vllm.fp8_dense_linear are mutually exclusive.")
+        active_fp8_kwargs = fp8_kwargs or dense_fp8_kwargs
+        if active_fp8_kwargs:
             supported_args = _async_engine_arg_names()
             if supported_args is not None:
                 missing_fp8_args = [k for k in ("quantization", "quantization_config") if k not in supported_args]
                 if missing_fp8_args:
                     raise RuntimeError(
-                        "vllm.fp8_routed_experts requires vLLM AsyncEngineArgs support for "
+                        "Online FP8 rollout quantization requires vLLM AsyncEngineArgs support for "
                         f"{missing_fp8_args}, which is absent in vLLM {vllm.__version__}."
                     )
             if actor_kwargs.get("kv_cache_dtype") not in (None, "auto"):
                 raise ValueError(
-                    f"vllm.fp8_routed_experts forbids non-auto kv_cache_dtype={actor_kwargs.get('kv_cache_dtype')!r}."
+                    f"Online FP8 rollout quantization forbids non-auto kv_cache_dtype={actor_kwargs.get('kv_cache_dtype')!r}."
                 )
-            actor_kwargs.update(fp8_kwargs)
+            actor_kwargs.update(active_fp8_kwargs)
 
         vllm_engines.append(
             RolloutRayActor.options(

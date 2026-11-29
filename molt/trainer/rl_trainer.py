@@ -820,7 +820,17 @@ class GenerateSamplesActor:
             "vllm": {
                 k: v
                 for k, v in vars(self.args.vllm).items()
-                if k not in {"num_engines", "router_policy", "gpu_memory_utilization", "scheduling_policy", "fp8_routed_experts"}
+                if k
+                not in {
+                    "num_engines",
+                    "router_policy",
+                    "gpu_memory_utilization",
+                    "scheduling_policy",
+                    "fp8_routed_experts",
+                    "fp8_dense_linear",
+                    "prefix_match_unit",
+                    "mamba_block_size",
+                }
             },
             "reward": vars(self.args.reward),
             "filter": (self.args.algo.dynamic_filtering_enable, self.args.algo.dynamic_filtering_range),

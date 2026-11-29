@@ -38,12 +38,20 @@ def _ray_runtime_env_vars():
         "HF_HUB_CACHE",
         "HUGGINGFACE_HUB_CACHE",
         "MOLT_RENDER_CACHE",
+        "MOLT_RENDER_CACHE_SESSIONS",
+        "MOLT_RENDER_PNG_COMPRESS_LEVEL",
         "MOLT_AGENT_RUNNER_RESOURCE",
         "MOLT_DIRECT_ENGINE_ROUTING",
         "MOLT_DIRECT_ENGINE_PINNED",
         "MOLT_VLLM_SPEC_METHOD",
         "MOLT_VLLM_SPEC_TOKENS",
         "MOLT_VLLM_SPEC_SUFFIX_DEPTH",
+        "MOLT_VLLM_SPEC_BATCH_SCHEDULE",
+        "MOLT_VLLM_SPEC_CORPUS_TOKENS",
+        "MOLT_VLLM_SPEC_MAX_CACHED_REQUESTS",
+        "MOLT_VLLM_PREFIX_MATCH_UNIT",
+        "MOLT_VLLM_MAMBA_BLOCK_SIZE",
+        "MOLT_VLLM_CUDAGRAPH_MM_ENCODER",
         "MOLT_VLLM_MM_CACHE_GB",
         "MOLT_VLLM_MM_CACHE_TYPE",
         "MOLT_FSDP_NO_RESHARD_AFTER_FWD",
@@ -97,6 +105,7 @@ def _ray_runtime_env_vars():
         "MOLT_DEFER_GRAD_SYNC",
         "MOLT_VLLM_FP32_GDN_GATES",
         "MOLT_VLLM_FP8_ROUTED_EXPERTS",
+        "MOLT_VLLM_FP8_DENSE_LINEAR",
         "MOLT_FP32_LM_HEAD",
         "MOLT_FP32_RESIDUAL",
         "MOLT_TRAINER_WARMUP",
@@ -193,7 +202,10 @@ def train(args):
             data_parallel_size=getattr(args.vllm, "data_parallel_size", 1),
             max_logprobs=args.algo.advantage.score_centering_top_k,
             fp8_routed_experts=getattr(args.vllm, "fp8_routed_experts", None),
+            fp8_dense_linear=getattr(args.vllm, "fp8_dense_linear", None),
             scheduling_policy=getattr(args.vllm, "scheduling_policy", "fcfs"),
+            prefix_match_unit=getattr(args.vllm, "prefix_match_unit", None),
+            mamba_block_size=getattr(args.vllm, "mamba_block_size", None),
         )
 
     # Rollout gateway: serve each engine's OpenAI API + the real vllm-router in front of them.
@@ -941,6 +953,27 @@ if __name__ == "__main__":
         choices=["fcfs", "priority"],
         help="vLLM v1 request scheduling policy (`fcfs` default; `priority` schedules lower-priority-integer "
         "requests first and protects them from KV-cache preemption — auto-enabled by --rollout.straggler_priority_boost).",
+    )
+    parser.add_argument(
+        "--vllm.prefix_match_unit",
+        type=int,
+        default=None,
+        help="Finest token boundary for vLLM prefix-cache matching (e.g. 64 on Qwen3.5 GDN hybrids to eliminate "
+        "500-922 recomputed tail prefill tokens per turn). Defaults to None (vLLM default).",
+    )
+    parser.add_argument(
+        "--vllm.mamba_block_size",
+        type=int,
+        default=None,
+        help="Optional vLLM mamba/GDN prefix cache block size in tokens (when prefix caching is enabled).",
+    )
+    parser.add_argument(
+        "--vllm.fp8_dense_linear",
+        type=str,
+        default=None,
+        choices=["off", "mlp_per_block", "mlp_per_channel", "trunk_per_block", "trunk_per_channel"],
+        help="Online FP8 quantization for dense rollout models (e.g. Qwen3.5-27B TP=1 on H200). "
+        "Keeps ViT, lm_head, embeddings, GDN gates, and KV cache strictly in BF16/FP32.",
     )
     # -- sampling & rollout batching --
     parser.add_argument("--rollout.batch_size", type=int, default=1024, help="Batch size for make experience")
